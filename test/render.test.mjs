@@ -22,8 +22,108 @@ function fakeReact() {
   };
 }
 
-function boot(pulledValues, { tabs = [], teamControl = true, teamControlResult = { ok: true } } = {}) {
-  const { React, effects } = fakeReact();
+/* A stand-in whose hooks survive re-renders, for paths that need state or a
+   commit order: the board is the only component with hooks, so one cursor
+   over the expanded tree is enough. `render` expands the tree, attaches refs
+   through `hostFor(element)`, then flushes effects like a commit; `unmount`
+   runs what is left to clean up. */
+function statefulReact() {
+  const cells = [];
+  const queue = [];
+  let cursor = 0;
+  const same = (left, right) => !!left && !!right && left.length === right.length
+    && left.every((value, index) => Object.is(value, right[index]));
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props: { ...(props || {}), children } }),
+    useState(initial) {
+      const index = cursor++;
+      if (!(index in cells)) cells[index] = { value: typeof initial === 'function' ? initial() : initial };
+      const cell = cells[index];
+      return [cell.value, (next) => { cell.value = typeof next === 'function' ? next(cell.value) : next; }];
+    },
+    useRef(current) {
+      const index = cursor++;
+      if (!(index in cells)) cells[index] = { current };
+      return cells[index];
+    },
+    useMemo(factory, deps) {
+      const index = cursor++;
+      const cell = cells[index];
+      if (cell && same(cell.deps, deps)) return cell.value;
+      cells[index] = { deps, value: factory() };
+      return cells[index].value;
+    },
+    useCallback(callback, deps) {
+      return React.useMemo(() => callback, deps);
+    },
+    useEffect(effect, deps) {
+      const index = cursor++;
+      const cell = cells[index];
+      if (cell && deps && same(cell.deps, deps)) return;
+      const next = { deps, cleanup: cell ? cell.cleanup : undefined };
+      cells[index] = next;
+      queue.push(() => {
+        if (typeof next.cleanup === 'function') next.cleanup();
+        next.cleanup = effect();
+      });
+    },
+  };
+  const expand = (node, hostFor) => {
+    if (Array.isArray(node)) return node.map((child) => expand(child, hostFor));
+    if (!node || typeof node !== 'object') return node;
+    if (typeof node.type === 'function') return expand(node.type(node.props), hostFor);
+    const element = { type: node.type, props: { ...node.props, children: expand(node.props.children, hostFor) } };
+    if (node.props.ref && typeof node.props.ref === 'object') node.props.ref.current = hostFor(element);
+    return element;
+  };
+  return {
+    React,
+    effects: [],
+    render(element, hostFor = () => null) {
+      cursor = 0;
+      const tree = expand(element, hostFor);
+      while (queue.length) queue.shift()();
+      return tree;
+    },
+    unmount() {
+      cells.forEach((cell) => {
+        if (cell && typeof cell.cleanup === 'function') cell.cleanup();
+      });
+    },
+  };
+}
+
+/* The host DOM bits the board and watcher touch outside their own tree. */
+function fakeDocument({ columnWidth = 0 } = {}) {
+  const listeners = [];
+  return {
+    listeners,
+    head: { appendChild: () => {} },
+    createElement: () => ({ setAttribute: () => {}, remove: () => {} }),
+    querySelector: (selector) => (selector === '[data-rightbar-col]'
+      ? { getBoundingClientRect: () => ({ width: columnWidth }) }
+      : null),
+    addEventListener: (type, listener) => { listeners.push({ type, listener }); },
+    removeEventListener: (type, listener) => {
+      const index = listeners.findIndex((entry) => entry.type === type && entry.listener === listener);
+      if (index >= 0) listeners.splice(index, 1);
+    },
+  };
+}
+
+async function withDocument(document, run) {
+  const previous = globalThis.document;
+  globalThis.document = document;
+  try {
+    await run();
+  } finally {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  }
+}
+
+function boot(pulledValues, { tabs = [], teamControl = true, teamControlResult = { ok: true }, react } = {}) {
+  const { React, effects } = react || fakeReact();
   let definition;
   const storage = new Map();
   const window = {
@@ -418,6 +518,55 @@ test('non-empty lanes expose accessible collapse controls while empty lanes stay
   assert.equal(findByClass(activeHead, 'tkb-lane__chev'), null);
 });
 
+test('the disable dialog stays open while its request is in flight and shows the failure', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const document = fakeDocument();
+  await withDocument(document, async () => {
+    let settle;
+    const gate = new Promise((resolve) => { settle = resolve; });
+    const react = statefulReact();
+    const { slots } = boot({ agentTeam: rcTeam }, { react, teamControlResult: () => gate });
+    const props = sessionProps(rcTeam);
+    const render = () => react.render(slots['sidebar.right.pane.tab'](props));
+    const event = (extra) => ({ stopPropagation: () => {}, preventDefault: () => {}, ...extra });
+    try {
+      let tree = render();
+      findByClass(tree, 'tkb-team__btn').props.onClick(event());
+      tree = render();
+      findByClass(tree, 'tkb-team__danger').props.onClick(event());
+      tree = render();
+      assert.ok(findByClass(tree, 'tkb-team__danger').props.disabled, 'the request is in flight');
+
+      findByClass(tree, 'tkb-team').props.onKeyDown(event({ key: 'Escape' }));
+      tree = render();
+      assert.ok(findByClass(tree, 'tkb-team__pop'), 'Escape leaves the dialog open');
+
+      const outside = document.listeners.filter((entry) => entry.type === 'pointerdown');
+      assert.equal(outside.length, 1, 'the open dialog listens for outside presses');
+      outside.forEach((entry) => entry.listener({ target: {} }));
+      tree = render();
+      assert.ok(findByClass(tree, 'tkb-team__pop'), 'an outside press leaves the dialog open');
+
+      findByClass(tree, 'tkb-team__btn').props.onClick(event());
+      tree = render();
+      assert.ok(findByClass(tree, 'tkb-team__pop'), 'the switch leaves the dialog open');
+
+      settle({ ok: false, error: { message: 'permission denied' } });
+      for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setImmediate(resolve));
+      tree = render();
+      const error = findByClass(tree, 'tkb-team__err');
+      assert.ok(error, 'the failure is reported inside the dialog');
+      assert.equal(textOf(error), 'team.failed');
+
+      findByClass(tree, 'tkb-team').props.onKeyDown(event({ key: 'Escape' }));
+      tree = render();
+      assert.equal(findByClass(tree, 'tkb-team__pop'), null, 'once settled, Escape closes it again');
+    } finally {
+      react.unmount();
+    }
+  });
+});
+
 test('disabling the team calls the only exposed remote method', async () => {
   const { plugin, teamCalls, storage } = boot({ agentTeam: rcTeam });
   await plugin.__internals.disableTeam('S-lead');
@@ -551,24 +700,8 @@ test('a finished idle board closes once the Team is switched off elsewhere', asy
   }
 });
 
-/* The watcher measures the right column through the host DOM; tests give it
-   a column of the requested width for the duration of `run`. */
-async function withColumn(width, run) {
-  const previous = globalThis.document;
-  globalThis.document = {
-    head: { appendChild: () => {} },
-    createElement: () => ({ setAttribute: () => {}, remove: () => {} }),
-    querySelector: (selector) => (selector === '[data-rightbar-col]'
-      ? { getBoundingClientRect: () => ({ width }) }
-      : null),
-  };
-  try {
-    await run();
-  } finally {
-    if (previous === undefined) delete globalThis.document;
-    else globalThis.document = previous;
-  }
-}
+/* The watcher measures the right column through the host DOM. */
+const withColumn = (width, run) => withDocument(fakeDocument({ columnWidth: width }), run);
 
 test('a failed open leaves a column the user already had open', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });

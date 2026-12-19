@@ -1295,6 +1295,7 @@ window.__ModuleLoader__.load({
       const pinnedRef = useRef(false);
       const teamRef = useRef(null);
       const cancelBtnRef = useRef(null);
+      const teamBusyRef = useRef(false);
 
       if (prevSessionIdRef.current !== sessionId) {
         prevSessionIdRef.current = sessionId;
@@ -1356,19 +1357,30 @@ window.__ModuleLoader__.load({
         setTeamError(null);
       }, []);
 
+      /* What the user can do to the dialog. While a disable request is in
+         flight it stays open, because its outcome, a failure included, is
+         reported only inside it. A Session switch still closes it. */
+      const dismissTeamMenu = useCallback(() => {
+        if (teamBusyRef.current) return;
+        closeTeamMenu();
+      }, [closeTeamMenu]);
+
       const confirmDisarm = useCallback(() => {
-        if (teamBusy) return;
+        if (teamBusyRef.current) return;
+        teamBusyRef.current = true;
         setTeamBusy(true);
         setTeamError(null);
         disableTeam(sessionId).then(() => {
+          teamBusyRef.current = false;
           setTeamBusy(false);
           setTeamMenu(false);
         }, (error) => {
+          teamBusyRef.current = false;
           setTeamBusy(false);
           const isUnavailable = error && error.code === 'NO_TEAM_CONTROL';
           setTeamError(isUnavailable ? t('team.unavailable') : t('team.failed', { message: error && error.message ? error.message : String(error) }));
         });
-      }, [sessionId, teamBusy, t]);
+      }, [sessionId, t]);
 
       useEffect(() => {
         if (!teamMenu) return undefined;
@@ -1379,11 +1391,11 @@ window.__ModuleLoader__.load({
         const onDown = (event) => {
           const node = teamRef.current;
           if (node && typeof node.contains === 'function' && event.target && node.contains(event.target)) return;
-          closeTeamMenu();
+          dismissTeamMenu();
         };
         document.addEventListener('pointerdown', onDown, true);
         return () => document.removeEventListener('pointerdown', onDown, true);
-      }, [teamMenu, closeTeamMenu]);
+      }, [teamMenu, dismissTeamMenu]);
 
       const hasVisibleBoard = !!team && team.enabled === true && model.tasks.length > 0;
 
@@ -2740,7 +2752,7 @@ window.__ModuleLoader__.load({
           onKeyDown: (event) => {
             if (event.key !== 'Escape') return;
             event.stopPropagation();
-            closeTeamMenu();
+            dismissTeamMenu();
           },
         },
         h('button', {
@@ -2752,6 +2764,7 @@ window.__ModuleLoader__.load({
           title: t('team.disable'),
           onClick: (event) => {
             event.stopPropagation();
+            if (teamBusyRef.current) return;
             hideTip();
             setTeamError(null);
             setTeamMenu((open) => !open);
@@ -2795,7 +2808,7 @@ window.__ModuleLoader__.load({
             disabled: teamBusy || undefined,
             onClick: (event) => {
               event.stopPropagation();
-              closeTeamMenu();
+              dismissTeamMenu();
             },
           }, t('team.cancel')),
           h('button', {
