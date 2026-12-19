@@ -1283,7 +1283,10 @@ window.__ModuleLoader__.load({
       const gridRef = useRef(null);
       const flightsRef = useRef(null);
       const tipRef = useRef(null);
-      const cardRectsRef = useRef(null);
+      /* FLIP bookkeeping: the layout key last committed, and the "first"
+         rects measured for the change that is about to commit. */
+      const committedLayoutKey = useRef(null);
+      const firstRects = useRef(null);
       const activeFlightsRef = useRef([]);
       const replayTimersRef = useRef([]);
       const latestModelRef = useRef(null);
@@ -1300,7 +1303,8 @@ window.__ModuleLoader__.load({
       if (prevSessionIdRef.current !== sessionId) {
         prevSessionIdRef.current = sessionId;
         previousTasks.current = null;
-        cardRectsRef.current = null;
+        committedLayoutKey.current = null;
+        firstRects.current = null;
       }
 
       const model = useMemo(
@@ -1515,17 +1519,32 @@ window.__ModuleLoader__.load({
         return rects;
       }, []);
 
-      const motionKey = model.tasks
+      const layoutKey = model.tasks
         .map((task) => task.id + ':' + task.status + ':' + (task.ready ? '1' : '0'))
-        .join('|');
+        .join('|') + '#' + LANES.map((key) => (collapsed[key] ? '1' : '0')).join('');
+
+      /* FLIP "first": where the cards sit right before this render's change
+         reaches the DOM. A snapshot kept from the previous change would go
+         stale as soon as anything else moved the cards (an expanded card,
+         the failure banner, the catch-up pill, a resize, a scroll), and the
+         next change would then fly cards that never moved. Reading layout
+         here is a pure read, taken once per pending key. */
+      if (committedLayoutKey.current !== null && committedLayoutKey.current !== layoutKey
+        && rootRef.current && (!firstRects.current || firstRects.current.key !== layoutKey)) {
+        firstRects.current = { key: layoutKey, rects: snapshotRects(rootRef.current) };
+      }
 
       useLayout(() => {
+        const first = firstRects.current;
+        firstRects.current = null;
+        committedLayoutKey.current = layoutKey;
         const root = rootRef.current;
         if (!root || typeof root.getBoundingClientRect !== 'function') return undefined;
         cleanupFlights();
+        if (!first || first.key !== layoutKey) return undefined;
         const nextRects = snapshotRects(root);
-        const prevRects = cardRectsRef.current;
-        if (prevRects && prevRects.size > 0 && !reducedMotion() && nextRects.size > 0) {
+        const prevRects = first.rects;
+        if (prevRects.size > 0 && !reducedMotion() && nextRects.size > 0) {
           let crossCount = 0;
           nextRects.forEach((next, id) => {
             const prev = prevRects.get(id);
@@ -1594,13 +1613,8 @@ window.__ModuleLoader__.load({
             }
           });
         }
-        const stored = new Map();
-        nextRects.forEach((val, id) => {
-          stored.set(id, { x: val.x, y: val.y, w: val.w, h: val.h, status: val.status });
-        });
-        cardRectsRef.current = stored;
         return undefined;
-      }, [motionKey, collapsed, cleanupFlights, snapshotRects]);
+      }, [layoutKey, cleanupFlights, snapshotRects]);
 
       useEffect(() => {
         const timer = setTimeout(() => setEntering(false), 1000);
@@ -2178,15 +2192,7 @@ window.__ModuleLoader__.load({
         setFocusedDepId(null);
         setConflictPair(null);
         setRelayWires(EMPTY);
-        if (activeFlightsRef.current.length === 0 && rootRef.current) {
-          const fresh = snapshotRects(rootRef.current);
-          const stored = new Map();
-          fresh.forEach((val, id) => {
-            stored.set(id, { x: val.x, y: val.y, w: val.w, h: val.h, status: val.status });
-          });
-          cardRectsRef.current = stored;
-        }
-      }, [hideTip, clearReplayTimers, snapshotRects]);
+      }, [hideTip, clearReplayTimers]);
 
       if (!team || team.enabled !== true || model.tasks.length === 0) return null;
 

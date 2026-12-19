@@ -433,6 +433,89 @@ test('odometer wheels keep their identity by place value across a digit carry', 
   assert.deepEqual(wheelKeys(10), [1, 0], 'the ones wheel stays the ones wheel when the tens wheel appears');
 });
 
+test('card motion starts where cards were right before the change, not at the last change', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  await withDocument(fakeDocument(), async () => {
+    /* A DOM double: card rects come from `layout`; `commitLayout`, when set,
+       replaces it the moment React attaches the root ref, i.e. at commit. */
+    let layout = new Map([
+      ['task-3', { y: 100, status: 'pending' }],
+      ['task-2', { y: 300, status: 'in_progress' }],
+      ['task-1', { y: 500, status: 'completed' }],
+    ]);
+    let commitLayout = null;
+    const moved = [];
+    const flown = [];
+    const card = (id) => ({
+      style: {},
+      classList: { add: () => {}, remove: () => {} },
+      getAttribute: (name) => (name === 'data-task-id' ? id : (name === 'data-status' ? layout.get(id).status : null)),
+      closest: () => ({ hasAttribute: () => false }),
+      getBoundingClientRect: () => {
+        const { y } = layout.get(id);
+        return { left: 10, top: y, right: 390, bottom: y + 60, width: 380, height: 60 };
+      },
+      animate: () => {
+        moved.push(id);
+        return { finished: new Promise(() => {}), cancel: () => {} };
+      },
+      cloneNode: () => ({
+        style: {},
+        removeAttribute: () => {},
+        setAttribute: () => {},
+        animate: () => {
+          flown.push(id);
+          return { finished: new Promise(() => {}), cancel: () => {} };
+        },
+      }),
+    });
+    const root = {
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 400, bottom: 900, width: 400, height: 900 }),
+      querySelectorAll: (selector) => (selector === '.tkb-card' ? Array.from(layout.keys(), card) : []),
+    };
+    const flights = { appendChild: () => {}, replaceChildren: () => {} };
+    const hostFor = (element) => {
+      if (element.props.className === 'tkb-root') {
+        if (commitLayout) {
+          layout = commitLayout;
+          commitLayout = null;
+        }
+        return root;
+      }
+      if (element.props.className === 'tkb-flights') return flights;
+      return null;
+    };
+
+    const react = statefulReact();
+    const { slots } = boot({ agentTeam: rcTeam }, { react });
+    let team = rcTeam;
+    const render = () => react.render(slots['sidebar.right.pane.tab'](sessionProps(team)), hostFor);
+    try {
+      render();
+      assert.deepEqual([moved, flown], [[], []], 'nothing moves on mount');
+
+      /* Something outside the task data moves every card down by 80px: an
+         expanded card above them, the failure banner, the catch-up pill. */
+      layout = new Map(Array.from(layout, ([id, rect]) => [id, { ...rect, y: rect.y + 80 }]));
+      render();
+
+      team = { ...rcTeam, tasks: rcTeam.tasks.map((task) => (task.id === 'task-2' ? { ...task, status: 'completed', revision: 5 } : task)) };
+      commitLayout = new Map([
+        ['task-3', { y: 180, status: 'pending' }],
+        ['task-2', { y: 560, status: 'completed' }],
+        ['task-1', { y: 620, status: 'completed' }],
+      ]);
+      render();
+
+      assert.deepEqual(flown, ['task-2'], 'the card that changed lane flies');
+      assert.ok(!moved.includes('task-3'), `task-3 never moved on screen and must stay put, moved: ${moved.join(',')}`);
+      assert.ok(moved.includes('task-1'), 'a card that was really pushed down still slides');
+    } finally {
+      react.unmount();
+    }
+  });
+});
+
 test('board renders interactive scope chips, conflict steer nudge, and all-done debrief strip', () => {
   const { slots } = boot({ agentTeam: rcTeam });
   const partialBoard = slots['sidebar.right.pane.tab'](sessionProps(rcTeam));
