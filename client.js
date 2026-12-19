@@ -155,7 +155,7 @@ window.__ModuleLoader__.load({
       'card.provisioning': 'Starting',
       'card.failed': 'Failed',
       'card.lead': 'Lead agent',
-      'card.stalled': 'Idle',
+      'card.stalled': 'Needs check',
       'card.stalledSub': 'Owner stopped running while task is still in progress',
       'card.elapsed': '{min}m',
       'card.elapsedSub': 'Running for {min} min',

@@ -46,8 +46,15 @@ function boot(pulledValues, { tabs = [], teamControl = true, teamControlResult =
   const teamCalls = [];
   const disposers = [];
   const layoutCalls = [];
+  const registered = {};
   const ctx = {
-    locale: { bind: () => (key) => key, register: () => () => {} },
+    locale: {
+      bind: () => (key) => key,
+      register: (namespace, dictionaries) => {
+        registered[namespace] = dictionaries;
+        return () => {};
+      },
+    },
     effect: (setup) => { disposers.push(setup()); },
     sidebarRightTabs: { register: () => () => {} },
     sidebarRight: {
@@ -97,7 +104,7 @@ function boot(pulledValues, { tabs = [], teamControl = true, teamControlResult =
     },
   };
   plugin.apply(ctx);
-  return { plugin, slots, effects, opened, closed, teamCalls, tabs, storage, disposers, window, layoutCalls };
+  return { plugin, slots, effects, opened, closed, teamCalls, tabs, storage, disposers, window, layoutCalls, registered };
 }
 
 function sessionProps(team, { running = false } = {}) {
@@ -244,6 +251,15 @@ test('an idle session probes once and opens a board created in its last turn', a
     }
   } finally {
     cleanups.forEach((cleanup) => cleanup());
+  }
+});
+
+test('both dictionaries carry the same keys and tell a stalled task from an idle teammate', () => {
+  const { registered } = boot({ agentTeam: rcTeam });
+  const { zh, en } = registered.teamKanban;
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
+  for (const [lang, dict] of [['zh', zh], ['en', en]]) {
+    assert.notEqual(dict['card.stalled'], dict['card.idle'], `${lang}: the stall chip must not read like a teammate state`);
   }
 });
 
