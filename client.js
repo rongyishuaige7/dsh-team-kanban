@@ -3029,6 +3029,14 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /* Whether the right column currently takes room on screen. */
+    function rightColumnShown() {
+      if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return false;
+      if (document.querySelector('[data-rightbar-fullscreen]')) return true;
+      const column = document.querySelector('[data-rightbar-col]');
+      return !!column && column.getBoundingClientRect().width >= 8;
+    }
+
     /* Reserve the right column once for a board that a saved layout restored,
        because the seat folds `expanded` back while the frame still reports zero
        track width. One shot only: a column the user folds later stays folded. */
@@ -3037,10 +3045,7 @@ window.__ModuleLoader__.load({
       columnEnsured.add(sessionId);
       try {
         if (typeof document === 'undefined') return;
-        if (document.querySelector('[data-rightbar-fullscreen]')) return;
-        const column = document.querySelector('[data-rightbar-col]');
-        const width = column ? column.getBoundingClientRect().width : 0;
-        if (width >= 8) return;
+        if (rightColumnShown()) return;
         if (ctx.layout && typeof ctx.layout.openRightbar === 'function') {
           ctx.layout.openRightbar(true, false);
         }
@@ -3244,8 +3249,22 @@ window.__ModuleLoader__.load({
            while `canShow` (rightbar track width > 0) is still false, so opening
            the tab alone can never slide a closed column out. */
         let lastOpenError = null;
+        /* A failed attempt folds the column back only when this plugin was
+           the one that unfolded it; a column the user already had open for
+           files or a terminal stays as it was. */
+        let columnWasShown = false;
+        try {
+          columnWasShown = rightColumnShown();
+        } catch (error) {
+          /* Unknown counts as closed, the pre-existing behaviour. */
+        }
         const attemptOpen = (keepColumn) => {
-          if (findBoardTab()) return true;
+          if (findBoardTab()) {
+            /* An earlier attempt landed after it was checked, possibly after
+               that attempt folded the column back: give the board its room. */
+            ensureColumnOnce(ctx, sessionId);
+            return true;
+          }
           const layout = ctx.layout;
           try {
             if (layout && typeof layout.openRightbar === 'function') layout.openRightbar(true, false);
@@ -3258,7 +3277,7 @@ window.__ModuleLoader__.load({
             lastOpenError = error;
           }
           if (findBoardTab()) return true;
-          if (keepColumn) return false;
+          if (keepColumn || columnWasShown) return false;
           try {
             if (layout && typeof layout.closeRightbar === 'function') layout.closeRightbar();
           } catch (error) {}

@@ -45,6 +45,7 @@ function boot(pulledValues, { tabs = [], teamControl = true, teamControlResult =
   const closed = [];
   const teamCalls = [];
   const disposers = [];
+  const layoutCalls = [];
   const ctx = {
     locale: { bind: () => (key) => key, register: () => () => {} },
     effect: (setup) => { disposers.push(setup()); },
@@ -59,7 +60,10 @@ function boot(pulledValues, { tabs = [], teamControl = true, teamControlResult =
         if (index >= 0) tabs.splice(index, 1);
       },
     },
-    layout: { openRightbar: () => {}, closeRightbar: () => {} },
+    layout: {
+      openRightbar: () => { layoutCalls.push('open'); },
+      closeRightbar: () => { layoutCalls.push('close'); },
+    },
     slots: {
       inject: (name, register) => register(),
       register: (options, component) => {
@@ -93,7 +97,7 @@ function boot(pulledValues, { tabs = [], teamControl = true, teamControlResult =
     },
   };
   plugin.apply(ctx);
-  return { plugin, slots, effects, opened, closed, teamCalls, tabs, storage, disposers, window };
+  return { plugin, slots, effects, opened, closed, teamCalls, tabs, storage, disposers, window, layoutCalls };
 }
 
 function sessionProps(team, { running = false } = {}) {
@@ -509,6 +513,72 @@ test('a finished idle board closes once the Team is switched off elsewhere', asy
   } finally {
     cleanups.forEach((cleanup) => cleanup());
   }
+});
+
+/* The watcher measures the right column through the host DOM; tests give it
+   a column of the requested width for the duration of `run`. */
+async function withColumn(width, run) {
+  const previous = globalThis.document;
+  globalThis.document = {
+    head: { appendChild: () => {} },
+    createElement: () => ({ setAttribute: () => {}, remove: () => {} }),
+    querySelector: (selector) => (selector === '[data-rightbar-col]'
+      ? { getBoundingClientRect: () => ({ width }) }
+      : null),
+  };
+  try {
+    await run();
+  } finally {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  }
+}
+
+test('a failed open leaves a column the user already had open', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  await withColumn(320, async () => {
+    const { slots, effects, opened, layoutCalls } = boot({ agentTeam: rcTeam });
+    slots['conversation.session.header.actions'](sessionProps(rcTeam, { running: true }));
+    const cleanups = effects.map((effect) => effect()).filter((cleanup) => typeof cleanup === 'function');
+    try {
+      t.mock.timers.tick(9000);
+      assert.equal(opened.length, 7, 'the first attempt and all six retries ran');
+      assert.ok(!layoutCalls.includes('close'), `the column must stay open, got ${layoutCalls.join(',')}`);
+    } finally {
+      cleanups.forEach((cleanup) => cleanup());
+    }
+  });
+});
+
+test('a failed open still folds back a column the plugin unfolded', async () => {
+  await withColumn(0, async () => {
+    const { slots, effects, layoutCalls } = boot({ agentTeam: rcTeam });
+    slots['conversation.session.header.actions'](sessionProps(rcTeam, { running: true }));
+    const cleanups = effects.map((effect) => effect()).filter((cleanup) => typeof cleanup === 'function');
+    try {
+      assert.deepEqual(layoutCalls, ['open', 'close']);
+    } finally {
+      cleanups.forEach((cleanup) => cleanup());
+    }
+  });
+});
+
+test('a board that lands after its attempt gets its column back', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  await withColumn(0, async () => {
+    const tabs = [];
+    const { slots, effects, layoutCalls } = boot({ agentTeam: rcTeam }, { tabs });
+    slots['conversation.session.header.actions'](sessionProps(rcTeam, { running: true }));
+    const cleanups = effects.map((effect) => effect()).filter((cleanup) => typeof cleanup === 'function');
+    try {
+      assert.deepEqual(layoutCalls, ['open', 'close'], 'the first check missed the tab');
+      tabs.push({ id: 'late-1', kind: 'dsh-team-kanban.board', sessionId: 'S-lead' });
+      t.mock.timers.tick(120);
+      assert.deepEqual(layoutCalls, ['open', 'close', 'open']);
+    } finally {
+      cleanups.forEach((cleanup) => cleanup());
+    }
+  });
 });
 
 test('a chip left under the 0.3.x kind is closed and replaced', async () => {
