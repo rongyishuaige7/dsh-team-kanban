@@ -788,6 +788,7 @@ window.__ModuleLoader__.load({
 
     const PULL_FAST_MS = 2500;
     const PULL_SLOW_MS = 10000;
+    const PULL_IDLE_MS = 30000;
 
     /* Pull cadence for one Session:
        - 'fast' while the Team has tasks and the Lead or a teammate runs;
@@ -795,13 +796,16 @@ window.__ModuleLoader__.load({
          for a child Session may be missing), or while the Session runs with
          no visible task, so a turn's first `team_task_create` is still seen
          on a host that delivers no projection frames;
-       - 'off' when idle, or once a pull showed that this host serves no
-         `agentTeam` projection at all. */
+       - 'idle' while a finished board is still shown and nobody runs: the
+         Team switch can be turned off from the model menu, and no frame
+         would ever announce it;
+       - 'off' when idle without a board, or once a pull showed that this
+         host serves no `agentTeam` projection at all. */
     function pullPlan(team, state) {
       const hasTask = !!team && team.enabled === true && team.tasks.length > 0;
       if (hasTask) {
         if (state.running || state.teamRunning) return 'fast';
-        return team.tasks.some((task) => task.status !== 'completed') ? 'slow' : 'off';
+        return team.tasks.some((task) => task.status !== 'completed') ? 'slow' : 'idle';
       }
       if (state.unsupported) return 'off';
       return state.running ? 'slow' : 'off';
@@ -3158,6 +3162,21 @@ window.__ModuleLoader__.load({
           };
         }
 
+        if (plan === 'idle') {
+          /* Same probes as an idle Session, then one quiet look per
+             PULL_IDLE_MS while the window is visible, so a board whose Team
+             was switched off elsewhere does not outlive it. */
+          runProbes();
+          timer = setInterval(() => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            pull();
+          }, PULL_IDLE_MS);
+          return () => {
+            settleListeners.delete(onSettle);
+            stop();
+          };
+        }
+
         pull();
         timer = setInterval(pull, plan === 'fast' ? PULL_FAST_MS : PULL_SLOW_MS);
         return () => {
@@ -5183,6 +5202,7 @@ window.__ModuleLoader__.load({
         markUnsupported,
         unsupportedSessions,
         pullPlan,
+        PULL_IDLE_MS,
         buildModel,
         disambiguateMonos,
         ownerDisplay,

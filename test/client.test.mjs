@@ -226,7 +226,7 @@ test('pullPlan only pulls fast for a Team at work', () => {
   assert.equal(pullPlan(open, { ...idle, teamRunning: true }), 'fast');
   assert.equal(pullPlan(open, idle), 'slow', 'unfinished work with unknown activity');
   assert.equal(pullPlan(open, { ...idle, unsupported: true }), 'slow', 'visible tasks override the mark');
-  assert.equal(pullPlan(done, idle), 'off');
+  assert.equal(pullPlan(done, idle), 'idle', 'a finished board still follows its Team switch');
   assert.equal(pullPlan(done, { ...idle, running: true }), 'fast');
 
   assert.equal(pullPlan(undefined, idle), 'off');

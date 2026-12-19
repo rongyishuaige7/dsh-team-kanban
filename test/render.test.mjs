@@ -467,6 +467,50 @@ test('disabling an idle and fully completed board automatically closes it', asyn
   }
 });
 
+test('a finished idle board closes once the Team is switched off elsewhere', async (t) => {
+  /* rc.3 delivers no projection frames, and switching the Team off from the
+     model menu moves neither `running` nor any task revision. Only the quiet
+     idle look can notice it. */
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const flush = async () => {
+    for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const completedTeam = {
+    enabled: true,
+    tasks: [
+      { id: 'task-1', revision: 3, subject: 'Done', description: '', status: 'completed', blockedBy: [], writeScopes: [] },
+    ],
+  };
+  const tabs = [{ id: 'board-tab-1', kind: 'dsh-team-kanban.board', sessionId: 'S-lead' }];
+  let currentValues = { agentTeam: completedTeam };
+  const { plugin, slots, effects, closed } = boot(() => currentValues, { tabs });
+  const props = sessionProps(completedTeam, { running: false });
+  slots['conversation.session.header.actions'](props);
+  const cleanups = effects.map((effect) => effect()).filter((cleanup) => typeof cleanup === 'function');
+
+  try {
+    t.mock.timers.tick(3600);
+    await flush();
+    assert.equal(closed.length, 0, 'the settle probes still see the Team on');
+
+    currentValues = { agentTeam: { ...completedTeam, enabled: false } };
+    t.mock.timers.tick(plugin.__internals.PULL_IDLE_MS);
+    await flush();
+    assert.equal(plugin.__internals.readFallbackTeam('S-lead').enabled, false, 'the idle look pulled the switch');
+
+    const before = effects.length;
+    slots['conversation.session.header.actions'](props);
+    const late = effects.slice(before).map((effect) => effect()).filter((cleanup) => typeof cleanup === 'function');
+    try {
+      assert.deepEqual(closed, ['board-tab-1']);
+    } finally {
+      late.forEach((cleanup) => cleanup());
+    }
+  } finally {
+    cleanups.forEach((cleanup) => cleanup());
+  }
+});
+
 test('a chip left under the 0.3.x kind is closed and replaced', async () => {
   const tabs = [{ id: 'legacy-1', kind: 'team-board', sessionId: 'S-lead' }];
   const { slots, effects, opened, closed } = boot({ agentTeam: rcTeam }, { tabs });
