@@ -313,6 +313,26 @@ test('header renders odometer score wheel, mates wrapper, and critical bottlenec
   assert.ok(unlocks && unlocks.props['data-critical'] === '', 'blocking >=2 downstream tasks sets data-critical');
 });
 
+test('odometer wheels keep their identity by place value across a digit carry', () => {
+  const wheelKeys = (completed) => {
+    const team = {
+      enabled: true,
+      tasks: Array.from({ length: completed }, (_, index) => ({
+        id: `task-${index + 1}`, revision: 1, subject: `T${index + 1}`, description: '', status: 'completed',
+        blockedBy: [], writeScopes: [], ready: true, writeScopeWarnings: [],
+      })),
+    };
+    const { slots } = boot({ agentTeam: team });
+    const keys = [];
+    renderTree(slots['sidebar.right.pane.tab'](sessionProps(team)), (element) => {
+      if (element.props.className === 'tkb-odo') keys.push(element.props.key);
+    });
+    return keys;
+  };
+  assert.deepEqual(wheelKeys(9), [0]);
+  assert.deepEqual(wheelKeys(10), [1, 0], 'the ones wheel stays the ones wheel when the tens wheel appears');
+});
+
 test('board renders interactive scope chips, conflict steer nudge, and all-done debrief strip', () => {
   const { slots } = boot({ agentTeam: rcTeam });
   const partialBoard = slots['sidebar.right.pane.tab'](sessionProps(rcTeam));

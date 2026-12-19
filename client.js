@@ -2647,8 +2647,11 @@ window.__ModuleLoader__.load({
           title: summary,
         },
         h('span', { className: 'tkb-score__done' },
-          String(counts.completed).split('').map((digit, index) => h('span', {
-            key: index,
+          /* Keyed by place value from the right, so 9 -> 10 rolls the ones
+             wheel to 0 and mounts a tens wheel, instead of rolling the old
+             ones wheel back to 1. */
+          String(counts.completed).split('').map((digit, index, digits) => h('span', {
+            key: digits.length - 1 - index,
             className: 'tkb-odo',
             style: { transform: 'translateY(' + (-Number(digit) * 1.15) + 'em)' },
           },
