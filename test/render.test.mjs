@@ -89,6 +89,7 @@ function statefulReact() {
       cells.forEach((cell) => {
         if (cell && typeof cell.cleanup === 'function') cell.cleanup();
       });
+      cells.length = 0;
     },
   };
 }
@@ -1217,6 +1218,186 @@ test('switching sessions invalidates in-flight disable promises immediately duri
       react.unmount();
     }
   });
+});
+
+test('remounting a previously viewed board skips entering animation so catch-up highlights are not masked', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const document = fakeDocument({ visibilityState: 'visible' });
+  await withDocument(document, async () => {
+    const react = statefulReact();
+    const { slots } = boot({ agentTeam: rcTeam }, { react });
+    try {
+      // Cold mount on a fresh session runs the entry animation.
+      const first = react.render(slots['sidebar.right.pane.tab'](sessionProps(rcTeam)));
+      assert.equal(first.props['data-entering'], '', 'cold mount runs entry animation');
+
+      // Switch to another right-sidebar tab (unmount stamps awaySnapshots.hiddenAt).
+      react.unmount();
+      t.mock.timers.tick(5000);
+
+      // Remount the board with completed progress: skips `data-entering` and triggers catch-up immediately.
+      const updated = {
+        ...rcTeam,
+        tasks: rcTeam.tasks.map((task) => (task.id === 'task-2' ? { ...task, status: 'completed', revision: 4 } : task)),
+      };
+      let second = react.render(slots['sidebar.right.pane.tab'](sessionProps(updated)));
+      second = react.render(slots['sidebar.right.pane.tab'](sessionProps(updated)));
+      assert.equal(second.props['data-entering'], undefined, 'returning to a viewed board skips cold entry animation');
+      assert.equal(findByClass(second, 'tkb-catchup').props['data-open'], '', 'catch-up triggers cleanly on remount');
+    } finally {
+      react.unmount();
+    }
+  });
+});
+
+test('sidebar refresh command pulls immediately, pauses fast polling while hidden, and recovers interval after failures', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const document = fakeDocument({ visibilityState: 'visible' });
+  await withDocument(document, async () => {
+    let pulls = 0;
+    let failCount = 3;
+    let boundCommands = null;
+    const react = statefulReact();
+    const { slots } = boot(() => {
+      pulls += 1;
+      if (failCount > 0) {
+        failCount -= 1;
+        throw new Error('transient ipc failure');
+      }
+      return { agentTeam: rcTeam };
+    }, { react });
+    const makeProps = () => ({
+      ...sessionProps(rcTeam, { running: true }),
+      useTabInfo: () => ({
+        tab: {
+          actions: {
+            bindCommands: (cmds) => {
+              boundCommands = cmds;
+              return () => {};
+            },
+          },
+        },
+      }),
+    });
+    const Combined = () => react.React.createElement(
+      'div',
+      null,
+      react.React.createElement(slots['conversation.session.header.actions'], makeProps()),
+      react.React.createElement(slots['sidebar.right.pane.tab'], makeProps()),
+    );
+    try {
+      react.render(react.React.createElement(Combined));
+      await Promise.resolve();
+      // 3 consecutive failures stop the fast interval (t=0, 2500, 5000).
+      t.mock.timers.tick(2500);
+      await Promise.resolve();
+      t.mock.timers.tick(2500);
+      await Promise.resolve();
+      assert.equal(pulls, 3);
+      t.mock.timers.tick(5000);
+      await Promise.resolve();
+      assert.equal(pulls, 3, 'stopped after 3 consecutive failures');
+
+      // Clicking the sidebar Refresh button fires an immediate fallback pull and restarts the interval.
+      assert.ok(boundCommands && typeof boundCommands.refresh === 'function');
+      boundCommands.refresh();
+      await Promise.resolve();
+      assert.equal(pulls, 4, 'refresh command triggers an immediate fallback pull');
+      t.mock.timers.tick(2500);
+      await Promise.resolve();
+      assert.equal(pulls, 5, 'successful recovery pull restarts the fast polling interval');
+
+      // Hiding the entire window pauses fast 2.5s polling; becoming visible pulls once immediately.
+      document.visibilityState = 'hidden';
+      document.listeners.filter((l) => l.type === 'visibilitychange').forEach((l) => l.listener());
+      t.mock.timers.tick(10000);
+      await Promise.resolve();
+      assert.equal(pulls, 5, 'fast polling stays silent while the window is hidden');
+
+      document.visibilityState = 'visible';
+      document.listeners.filter((l) => l.type === 'visibilitychange').forEach((l) => l.listener());
+      await Promise.resolve();
+      assert.equal(pulls, 6, 'returning to visible pulls exactly once without double-firing');
+    } finally {
+      react.unmount();
+    }
+  });
+});
+
+test('narrow mates toggle expands with scroll flag and collapses back; resize clears overlays and replay clears spot', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let roCallback = null;
+  const prevRO = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(cb) { roCallback = cb; }
+    observe() {}
+    disconnect() {}
+  };
+  const manyMatesTeam = {
+    enabled: true,
+    members: [
+      { id: 'S-lead', name: 'lead', role: 'lead', phase: 'active' },
+      { id: 'S-1', name: 'Alice', role: 'teammate', phase: 'active' },
+      { id: 'S-2', name: 'Bob', role: 'teammate', phase: 'active' },
+      { id: 'S-3', name: 'Cara', role: 'teammate', phase: 'active' },
+      { id: 'S-4', name: 'Dan', role: 'teammate', phase: 'active' },
+    ],
+    tasks: [
+      { id: 'task-1', revision: 2, subject: 'One', description: '', status: 'completed', blockedBy: [], writeScopes: [], ownerName: 'Alice', ready: true, writeScopeWarnings: [] },
+      { id: 'task-2', revision: 3, subject: 'Two', description: '', status: 'completed', blockedBy: ['task-1'], writeScopes: [], ownerName: 'Bob', ready: true, writeScopeWarnings: [] },
+    ],
+  };
+  let rootWidth = 360;
+  const root = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: rootWidth, bottom: 600, width: rootWidth, height: 600 }),
+    querySelectorAll: () => [],
+  };
+  const react = statefulReact();
+  const { slots } = boot({ agentTeam: manyMatesTeam }, { react });
+  const draw = () => react.render(
+    slots['sidebar.right.pane.tab'](sessionProps(manyMatesTeam)),
+    (el) => (el.props.className === 'tkb-root' ? root : null),
+  );
+  try {
+    let tree = draw();
+    tree = draw();
+    const moreBtn = findByClass(tree, 'tkb-mates__more');
+    assert.equal(textOf(moreBtn).trim(), '+1');
+
+    // Expand teammates on narrow width: gains data-expanded and shows collapse button.
+    moreBtn.props.onClick({ stopPropagation: () => {} });
+    tree = draw();
+    assert.equal(findByClass(tree, 'tkb-mates').props['data-expanded'], '', 'expanded narrow mates strip enables horizontal scroll');
+    const lessBtn = findByClass(tree, 'tkb-mates__more');
+    assert.equal(textOf(lessBtn).trim(), '−');
+
+    // Collapse back.
+    lessBtn.props.onClick({ stopPropagation: () => {} });
+    tree = draw();
+    assert.equal(findByClass(tree, 'tkb-mates').props['data-expanded'], undefined);
+    assert.equal(textOf(findByClass(tree, 'tkb-mates__more')).trim(), '+1');
+
+    // Pin a mate, then click constellation replay -> spot is cleared so replay nodes are not dimmed.
+    findByClass(tree, 'tkb-mc').props.onClick({ stopPropagation: () => {} });
+    tree = draw();
+    assert.ok(tree.props['data-spot'], 'mate is pinned');
+    const replayBtn = findByClass(findByClass(tree, 'tkb-debrief'), 'tkb-debrief__btn');
+    replayBtn.props.onClick();
+    t.mock.timers.tick(40);
+    tree = draw();
+    assert.equal(tree.props['data-spot'], undefined, 'constellation replay clears active teammate spotlight');
+    assert.equal(tree.props['data-constellation'], '', 'constellation replay is active');
+
+    // Dragging the sidebar width clears active constellation/overlay state.
+    rootWidth = 480;
+    roCallback([{ contentRect: { width: 480 } }]);
+    tree = draw();
+    assert.equal(tree.props['data-constellation'], undefined, 'resizing container clears stale-coordinate overlays');
+  } finally {
+    react.unmount();
+    if (prevRO === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevRO;
+  }
 });
 
 test('disabling the team calls the only exposed remote method', async () => {

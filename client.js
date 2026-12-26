@@ -55,6 +55,7 @@ window.__ModuleLoader__.load({
       'header.teammates': '队友运行中 {running}/{total}',
       'header.noTeammates': '暂无活跃队友',
       'header.moreMates': '展开其余 {count} 位队友',
+      'header.lessMates': '收起队友列表',
       'team.label': '团队',
       'team.disable': '停用智能体团队协作',
       'team.confirmTitle': '停用智能体团队协作？',
@@ -130,6 +131,7 @@ window.__ModuleLoader__.load({
       'header.teammates': 'Teammates active {running}/{total}',
       'header.noTeammates': 'No active teammates',
       'header.moreMates': 'Show {count} more teammates',
+      'header.lessMates': 'Collapse teammates',
       'team.label': 'Team',
       'team.disable': 'Disable agent teamwork',
       'team.confirmTitle': 'Disable agent teamwork?',
@@ -1126,7 +1128,7 @@ window.__ModuleLoader__.load({
       return clock;
     }
 
-    function syncSessionClock(sessionId, tasksOrModel, isRunningOrNow, maybeNow) {
+    function syncSessionClock(sessionId, tasksOrModel, isRunningOrNow, maybeNow, maybeMembers) {
       const tasks = Array.isArray(tasksOrModel)
         ? tasksOrModel
         : (tasksOrModel && Array.isArray(tasksOrModel.tasks) ? tasksOrModel.tasks : EMPTY);
@@ -1134,21 +1136,38 @@ window.__ModuleLoader__.load({
         ? isRunningOrNow
         : (tasksOrModel && typeof tasksOrModel.isRunning === 'function' ? tasksOrModel.isRunning : () => false);
       const now = typeof isRunningOrNow === 'function' ? maybeNow : isRunningOrNow;
+      const isProvisioning = (ownerId) => {
+        if (!ownerId) return false;
+        if (tasksOrModel && tasksOrModel.mateById && typeof tasksOrModel.mateById.get === 'function') {
+          const mate = tasksOrModel.mateById.get(ownerId);
+          return !!mate && mate.phase === 'provisioning';
+        }
+        if (Array.isArray(maybeMembers)) {
+          const member = maybeMembers.find((entry) => entry && entry.id === ownerId);
+          return !!member && member.phase === 'provisioning';
+        }
+        return false;
+      };
       const clock = getSessionClock(sessionId);
       const seen = new Set();
       tasks.forEach((task) => {
         seen.add(task.id);
         const running = task.ownerId ? isRunning(task.ownerId) : false;
+        const provisioning = task.ownerId && !running ? isProvisioning(task.ownerId) : false;
         let rec = clock.get(task.id);
         if (!rec) {
           rec = {
-            startedAt: task.status === 'in_progress' ? now : null,
-            idleSince: task.status === 'in_progress' && !running ? now : null,
+            startedAt: task.status === 'in_progress' && !provisioning ? now : null,
+            idleSince: task.status === 'in_progress' && !running && !provisioning ? now : null,
           };
           clock.set(task.id, rec);
           return;
         }
         if (task.status === 'in_progress') {
+          if (provisioning) {
+            rec.idleSince = null;
+            return;
+          }
           if (rec.startedAt === null) rec.startedAt = now;
           if (!running) {
             if (rec.idleSince === null) rec.idleSince = now;
@@ -1410,7 +1429,7 @@ window.__ModuleLoader__.load({
       const [relayWires, setRelayWires] = useState(EMPTY);
       const [flashId, setFlashId] = useState(null);
       const [tip, setTip] = useState(null);
-      const [entering, setEntering] = useState(true);
+      const [entering, setEntering] = useState(() => !awaySnapshots.has(sessionId));
       const [announcement, setAnnouncement] = useState('');
       const [teamMenu, setTeamMenu] = useState(false);
       const [teamBusy, setTeamBusy] = useState(false);
@@ -1558,26 +1577,6 @@ window.__ModuleLoader__.load({
       }, [teamMenu, dismissTeamMenu]);
 
       const hasVisibleBoard = !!team && team.enabled === true && model.tasks.length > 0;
-
-      useEffect(() => {
-        if (!hasVisibleBoard) return undefined;
-        const root = rootRef.current;
-        if (!root || typeof ResizeObserver !== 'function') return undefined;
-        const update = (w) => {
-          const narrow = w > 0 && w < 520;
-          setNarrowMates(narrow);
-          if (!narrow) setShowAllMates(false);
-        };
-        if (typeof root.getBoundingClientRect === 'function') {
-          update(root.getBoundingClientRect().width);
-        }
-        const ro = new ResizeObserver((entries) => {
-          const entry = entries && entries[0];
-          if (entry && entry.contentRect) update(entry.contentRect.width);
-        });
-        ro.observe(root);
-        return () => ro.disconnect();
-      }, [hasVisibleBoard]);
 
       const queueTip = useCallback((target, title, sub, opts) => {
         if (!target) return;
@@ -1777,14 +1776,57 @@ window.__ModuleLoader__.load({
       }, [layoutKey, cleanupFlights, snapshotRects]);
 
       useEffect(() => {
+        if (!entering) return undefined;
         const timer = setTimeout(() => setEntering(false), 1000);
         return () => clearTimeout(timer);
-      }, []);
+      }, [entering]);
 
       const clearReplayTimers = useCallback(() => {
         replayTimersRef.current.forEach(clearTimeout);
         replayTimersRef.current = [];
       }, []);
+
+      const clearTransientOverlays = useCallback(() => {
+        hideTip();
+        clearTimeout(lineageTimer.current);
+        clearTimeout(uiTimers.current.relayDelay);
+        clearTimeout(uiTimers.current.relay);
+        clearTimeout(uiTimers.current.unlockDelay);
+        pendingRelayEdgesRef.current.clear();
+        pendingUnlockIdsRef.current.clear();
+        clearReplayTimers();
+        setCritStage(-1);
+        setLineageId(null);
+        setFocusedDepId(null);
+        setConflictPair(null);
+        setWires(EMPTY);
+        setRelayWires(EMPTY);
+      }, [hideTip, clearReplayTimers]);
+
+      useEffect(() => {
+        if (!hasVisibleBoard) return undefined;
+        const root = rootRef.current;
+        if (!root || typeof ResizeObserver !== 'function') return undefined;
+        let lastW = 0;
+        const update = (w) => {
+          const narrow = w > 0 && w < 520;
+          setNarrowMates(narrow);
+          if (!narrow) setShowAllMates(false);
+          if (lastW > 0 && w > 0 && Math.abs(w - lastW) > 1) {
+            clearTransientOverlays();
+          }
+          if (w > 0) lastW = w;
+        };
+        if (typeof root.getBoundingClientRect === 'function') {
+          update(root.getBoundingClientRect().width);
+        }
+        const ro = new ResizeObserver((entries) => {
+          const entry = entries && entries[0];
+          if (entry && entry.contentRect) update(entry.contentRect.width);
+        });
+        ro.observe(root);
+        return () => ro.disconnect();
+      }, [hasVisibleBoard, clearTransientOverlays]);
 
       useEffect(() => {
         const timers = uiTimers.current;
@@ -1842,6 +1884,7 @@ window.__ModuleLoader__.load({
         if (!actions || typeof actions.bindCommands !== 'function') return undefined;
         return actions.bindCommands({
           refresh: () => {
+            requestPullOnce(sessionId);
             try {
               const pending = runtime.sessions.refreshProjections(sessionId);
               if (pending && typeof pending.catch === 'function') pending.catch(() => {});
@@ -2164,6 +2207,9 @@ window.__ModuleLoader__.load({
         if (!crit || !crit.pathIds.length) return;
         clearReplayTimers();
         hideTip();
+        pinnedRef.current = false;
+        setPinned(false);
+        setSpot(null);
         setLineageId(null);
         if (collapsed.completed) {
           setCollapsed((prev) => Object.assign({}, prev, { completed: false }));
@@ -2505,20 +2551,8 @@ window.__ModuleLoader__.load({
       }, [expandedId, spot, critStage, clearReplayTimers]);
 
       const handleScroll = useCallback(() => {
-        hideTip();
-        clearTimeout(lineageTimer.current);
-        clearTimeout(uiTimers.current.relayDelay);
-        clearTimeout(uiTimers.current.relay);
-        clearTimeout(uiTimers.current.unlockDelay);
-        pendingRelayEdgesRef.current.clear();
-        pendingUnlockIdsRef.current.clear();
-        clearReplayTimers();
-        setCritStage(-1);
-        setLineageId(null);
-        setFocusedDepId(null);
-        setConflictPair(null);
-        setRelayWires(EMPTY);
-      }, [hideTip, clearReplayTimers]);
+        clearTransientOverlays();
+      }, [clearTransientOverlays]);
 
       if (!team || team.enabled !== true || model.tasks.length === 0) return null;
 
@@ -3078,6 +3112,7 @@ window.__ModuleLoader__.load({
             role: 'group',
             'aria-label': matesLabel,
             'data-overflow': hiddenMatesCount > 0 ? '' : undefined,
+            'data-expanded': narrowMates && showAllMates && model.mates.length > 3 ? '' : undefined,
           },
           visibleMates.length
             ? visibleMates.map((mate) => {
@@ -3135,7 +3170,20 @@ window.__ModuleLoader__.load({
                 setShowAllMates(true);
               },
             }, '+' + hiddenMatesCount)
-            : null),
+            : (narrowMates && showAllMates && model.mates.length > 3
+              ? h('button', {
+                type: 'button',
+                className: 'tkb-mates__more',
+                'aria-label': t('header.lessMates'),
+                onPointerEnter: (event) => queueTip(event.currentTarget, t('header.lessMates'), ''),
+                onPointerLeave: hideTip,
+                onClick: (event) => {
+                  event.stopPropagation();
+                  hideTip();
+                  setShowAllMates(false);
+                },
+              }, '−')
+              : null)),
         h('div', {
           className: 'tkb-team',
           ref: teamRef,
@@ -3524,7 +3572,7 @@ window.__ModuleLoader__.load({
           sessionTaskClocks.delete(sessionId);
           return;
         }
-        syncSessionClock(sessionId, team.tasks, isRunning, Date.now());
+        syncSessionClock(sessionId, team.tasks, isRunning, Date.now(), team.members);
       }, [child, sessionId, team, isRunning]);
 
       /* Bounded pull of the Host's current values on the cadence `pullPlan`
@@ -3544,8 +3592,10 @@ window.__ModuleLoader__.load({
         const settle = plan === 'off' && runningNow !== 1 && !unsupported;
         if (plan === 'off' && !settle) return undefined;
 
+        let disposed = false;
         let live = true;
         let busy = false;
+        let startingNow = false;
         let queuedPull = false;
         let failures = 0;
         let reported = false;
@@ -3556,12 +3606,23 @@ window.__ModuleLoader__.load({
           queuedPull = false;
           clearTimeout(timer);
           clearInterval(timer);
+          timer = 0;
           extraTimers.forEach(clearTimeout);
           extraTimers.length = 0;
         };
+        const startInterval = () => {
+          if (disposed || timer || !live || settle) return;
+          const cadence = plan === 'idle' ? PULL_IDLE_MS : (plan === 'fast' ? PULL_FAST_MS : PULL_SLOW_MS);
+          timer = setInterval(() => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            pull();
+          }, cadence);
+        };
         const pull = async () => {
-          if (busy || !live) return;
+          if (disposed || busy || !live) return;
           busy = true;
+          startingNow = true;
+          Promise.resolve().then(() => { startingNow = false; });
           let values;
           let failure;
           try {
@@ -3572,9 +3633,10 @@ window.__ModuleLoader__.load({
             failure = error && error.message ? error.message : String(error);
           }
           busy = false;
-          if (!live) return;
+          if (disposed || !live) return;
           if (values && typeof values === 'object') {
             failures = 0;
+            startInterval();
             if (Array.isArray(values.subagentCatalog)) {
               storeFallbackCatalog(sessionId, values.subagentCatalog);
             }
@@ -3611,43 +3673,63 @@ window.__ModuleLoader__.load({
         };
 
         const runProbes = () => {
+          if (disposed) return;
           extraTimers.forEach(clearTimeout);
           extraTimers.length = 0;
           failures = 0;
           live = true;
           [0, 1200, 3600].forEach((delay) => {
-            if (!live) return;
+            if (disposed || !live) return;
             const probeTimer = setTimeout(pull, delay);
             extraTimers.push(probeTimer);
           });
+        };
+
+        const triggerPullOnce = () => {
+          if (disposed) return;
+          failures = 0;
+          live = true;
+          if (busy) {
+            if (!startingNow) queuedPull = true;
+            return;
+          }
+          pull();
         };
 
         const onSettle = (id) => {
           if (id === sessionId) runProbes();
         };
         const onPullOnce = (id) => {
-          if (id !== sessionId) return;
-          failures = 0;
-          live = true;
-          if (busy) {
-            queuedPull = true;
-            return;
+          if (id === sessionId) triggerPullOnce();
+        };
+        const onVis = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+            triggerPullOnce();
           }
-          pull();
         };
         settleListeners.add(onSettle);
         pullOnceListeners.add(onPullOnce);
+
+        const cleanup = () => {
+          disposed = true;
+          settleListeners.delete(onSettle);
+          pullOnceListeners.delete(onPullOnce);
+          if (!settle && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVis);
+          }
+          stop();
+        };
 
         if (settle) {
           /* 0 s catches a projection that landed while the view was closed,
              1.2 s and 3.6 s catch a task record the Host flushed just after
              the turn ended. Then the board goes quiet again. */
           runProbes();
-          return () => {
-            settleListeners.delete(onSettle);
-            pullOnceListeners.delete(onPullOnce);
-            stop();
-          };
+          return cleanup;
+        }
+
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVis);
         }
 
         if (plan === 'idle') {
@@ -3655,24 +3737,13 @@ window.__ModuleLoader__.load({
              PULL_IDLE_MS while the window is visible, so a board whose Team
              was switched off elsewhere does not outlive it. */
           runProbes();
-          timer = setInterval(() => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-            pull();
-          }, PULL_IDLE_MS);
-          return () => {
-            settleListeners.delete(onSettle);
-            pullOnceListeners.delete(onPullOnce);
-            stop();
-          };
+          startInterval();
+          return cleanup;
         }
 
         pull();
-        timer = setInterval(pull, plan === 'fast' ? PULL_FAST_MS : PULL_SLOW_MS);
-        return () => {
-          settleListeners.delete(onSettle);
-          pullOnceListeners.delete(onPullOnce);
-          stop();
-        };
+        startInterval();
+        return cleanup;
       }, [ctx, sessionId, child, plan, runningNow, unsupported]);
 
       /* Three states, never two. An absent projection means the frame or the
@@ -4061,6 +4132,16 @@ window.__ModuleLoader__.load({
   -webkit-mask-image: linear-gradient(to right, var(--dsw-alias-label-primary) calc(100% - 18px), transparent 100%);
   mask-image: linear-gradient(to right, var(--dsw-alias-label-primary) calc(100% - 18px), transparent 100%);
 }
+.tkb-mates[data-expanded] {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  margin-top: -3px;
+  margin-bottom: -3px;
+  scrollbar-width: none;
+}
+.tkb-mates[data-expanded]::-webkit-scrollbar { display: none; }
 .tkb-mates__more {
   flex: none;
   height: 22px;
@@ -5465,7 +5546,7 @@ window.__ModuleLoader__.load({
 }
 
 .tkb-root[data-entering] .tkb-lane__head,
-.tkb-root[data-entering] .tkb-lane__body > * {
+.tkb-root[data-entering] .tkb-lane__body > :not(.is-flash):not(.is-unlocked):not(.is-landed) {
   animation: tkb-rise calc(480ms) var(--tkb-ease) both;
   animation-delay: calc(var(--i, 0) * 45ms);
 }

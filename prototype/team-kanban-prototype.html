@@ -440,6 +440,16 @@ button { font: inherit; }
   -webkit-mask-image: linear-gradient(to right, var(--dsw-alias-label-primary) calc(100% - 18px), transparent 100%);
   mask-image: linear-gradient(to right, var(--dsw-alias-label-primary) calc(100% - 18px), transparent 100%);
 }
+.tkb-mates[data-expanded] {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  margin-top: -3px;
+  margin-bottom: -3px;
+  scrollbar-width: none;
+}
+.tkb-mates[data-expanded]::-webkit-scrollbar { display: none; }
 .tkb-mates__more {
   flex: none;
   height: 22px;
@@ -1844,7 +1854,7 @@ button { font: inherit; }
 }
 
 .tkb-root[data-entering] .tkb-lane__head,
-.tkb-root[data-entering] .tkb-lane__body > * {
+.tkb-root[data-entering] .tkb-lane__body > :not(.is-flash):not(.is-unlocked):not(.is-landed) {
   animation: tkb-rise calc(480ms * var(--tkb-speed, 1)) var(--tkb-ease) both;
   animation-delay: calc(var(--i, 0) * 45ms);
 }

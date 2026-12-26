@@ -493,6 +493,39 @@ test('syncSessionClock and nextClockDelay handle epoch-0 timestamps with explici
   assert.equal(nextClockDelay(idleModel, clock, 5000), Infinity);
 });
 
+test('syncSessionClock does not accrue idleSince or startedAt while owner is provisioning', () => {
+  const { normalizeTeam, buildModel, syncSessionClock, detectStall } = loadClient();
+  const provisioningTeam = normalizeTeam({
+    members: [
+      { id: 'S-lead', name: 'lead', role: 'lead', phase: 'active' },
+      { id: 'S-b', name: 'Bob', role: 'teammate', phase: 'provisioning' },
+    ],
+    tasks: [
+      { id: 'task-1', revision: 1, subject: 'Booting', description: '', status: 'in_progress', blockedBy: [], writeScopes: [], ownerName: 'Bob', ready: true, writeScopeWarnings: [] },
+    ],
+  }, 'S-lead');
+  const provModel = buildModel(provisioningTeam, [], new Map(), {}, 'S-lead');
+  const clock = syncSessionClock('S-prov', provModel, 10_000);
+  assert.equal(clock.get('task-1').startedAt, null, 'provisioning wait is not billed as elapsed runtime');
+  assert.equal(clock.get('task-1').idleSince, null, 'provisioning wait does not accrue idle stall time');
+
+  // 10s later Bob finishes provisioning and flips to active, but has not started running yet.
+  const activeTeam = normalizeTeam({
+    members: [
+      { id: 'S-lead', name: 'lead', role: 'lead', phase: 'active' },
+      { id: 'S-b', name: 'Bob', role: 'teammate', phase: 'active' },
+    ],
+    tasks: [
+      { id: 'task-1', revision: 1, subject: 'Booting', description: '', status: 'in_progress', blockedBy: [], writeScopes: [], ownerName: 'Bob', ready: true, writeScopeWarnings: [] },
+    ],
+  }, 'S-lead');
+  const activeModel = buildModel(activeTeam, [], new Map(), {}, 'S-lead');
+  syncSessionClock('S-prov', activeModel, 20_000);
+  const rec = clock.get('task-1');
+  assert.equal(rec.idleSince, 20_000, 'idle clock begins only after provisioning completes');
+  assert.equal(detectStall(activeModel.tasks[0], false, activeModel.mateById.get('S-b'), 20_200 - rec.idleSince, 200), null, 'must not immediately false-alarm stalled right after provisioning');
+});
+
 
 
 
