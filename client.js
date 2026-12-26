@@ -1081,6 +1081,24 @@ window.__ModuleLoader__.load({
     const STALL_IDLE_MS = 4000;
     const LONG_RUN_MS = 180000;
     const AWAY_MIN_MS = 4000;
+    const CATCHUP_GRACE_MS = 3500;
+
+    function normalizeScope(scope) {
+      return String(scope || '')
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/^\.\//, '')
+        .replace(/\/\*+$/, '')
+        .replace(/\/+$/, '');
+    }
+
+    function scopesOverlap(left, right) {
+      const a = normalizeScope(left);
+      const b = normalizeScope(right);
+      if (!a || !b) return false;
+      if (a === b) return true;
+      return a.startsWith(b + '/') || b.startsWith(a + '/');
+    }
 
     const sessionTaskClocks = new Map();
     const awaySnapshots = new Map();
@@ -1308,25 +1326,32 @@ window.__ModuleLoader__.load({
       return null;
     }
 
+    function participantNames(model, t) {
+      const sorted = model.tasks.slice().sort(byNum);
+      const names = [];
+      const seen = new Set();
+      sorted.forEach((task) => {
+        const owner = ownerDisplay(task, model, t);
+        if (owner && !seen.has(owner)) {
+          seen.add(owner);
+          names.push(owner);
+        }
+      });
+      if (names.length) return names;
+      model.mates.forEach((mate) => {
+        const name = mate.lead ? t('card.lead') : mate.label;
+        if (name && !seen.has(name)) {
+          seen.add(name);
+          names.push(name);
+        }
+      });
+      return names;
+    }
+
     function buildDebriefMarkdown(model, crit, t) {
       const sorted = model.tasks.slice().sort(byNum);
       const pathLabel = crit.pathIds.map((id) => '#' + shortId(id)).join(' → ');
-      const memberNames = [];
-      const seenNames = new Set();
-      model.mates.forEach((mate) => {
-        const name = mate.lead ? t('card.lead') : mate.label;
-        if (name && !seenNames.has(name)) {
-          seenNames.add(name);
-          memberNames.push(name);
-        }
-      });
-      sorted.forEach((task) => {
-        const owner = ownerDisplay(task, model, t);
-        if (owner && !seenNames.has(owner)) {
-          seenNames.add(owner);
-          memberNames.push(owner);
-        }
-      });
+      const memberNames = participantNames(model, t);
       const lines = [
         t('debrief.mdTitle', { total: model.total }),
         t('debrief.mdCrit', { path: pathLabel || '—', depth: crit.depth }),
@@ -1407,6 +1432,7 @@ window.__ModuleLoader__.load({
       const teamRef = useRef(null);
       const cancelBtnRef = useRef(null);
       const teamBusyRef = useRef(false);
+      const sessionGenRef = useRef(0);
 
       if (prevSessionIdRef.current !== sessionId) {
         prevSessionIdRef.current = sessionId;
@@ -1479,14 +1505,17 @@ window.__ModuleLoader__.load({
 
       const confirmDisarm = useCallback(() => {
         if (teamBusyRef.current) return;
+        const gen = sessionGenRef.current;
         teamBusyRef.current = true;
         setTeamBusy(true);
         setTeamError(null);
         disableTeam(sessionId).then(() => {
+          if (sessionGenRef.current !== gen) return;
           teamBusyRef.current = false;
           setTeamBusy(false);
           setTeamMenu(false);
         }, (error) => {
+          if (sessionGenRef.current !== gen) return;
           teamBusyRef.current = false;
           setTeamBusy(false);
           const isUnavailable = error && error.code === 'NO_TEAM_CONTROL';
@@ -1737,6 +1766,8 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const timers = uiTimers.current;
         return () => {
+          sessionGenRef.current += 1;
+          teamBusyRef.current = false;
           cleanupFlights();
           clearReplayTimers();
           clearTimeout(tipTimer.current);
@@ -1764,7 +1795,9 @@ window.__ModuleLoader__.load({
 
       const handleCopy = useCallback((key, text) => {
         if (!text) return;
+        const gen = sessionGenRef.current;
         copyToClipboard(text).then((ok) => {
+          if (sessionGenRef.current !== gen) return;
           clearTimeout(uiTimers.current.copy);
           setCopiedState({ key, ok });
           let msg = ok ? t('card.copied') : t('card.copyFailed');
@@ -1850,11 +1883,20 @@ window.__ModuleLoader__.load({
             c1x = x1 + dir * k;
             c2x = x2 - dir * k;
           } else {
-            x1 = start.r - 6;
-            x2 = end.r - 6;
             const k = 26 + Math.min(40, Math.abs(end.cy - start.cy) * 0.15);
-            c1x = x1 + k;
-            c2x = x2 + k;
+            const rightmost = Math.max(start.r, end.r);
+            if (rightmost + k * 0.8 > rr.width) {
+              x1 = Math.max(4, start.l + 6);
+              x2 = Math.max(4, end.l + 6);
+              const lk = Math.min(k, Math.max(14, Math.min(start.l, end.l) - 2));
+              c1x = x1 - lk;
+              c2x = x2 - lk;
+            } else {
+              x1 = start.r - 6;
+              x2 = end.r - 6;
+              c1x = x1 + k;
+              c2x = x2 + k;
+            }
           }
           out.push({
             key: edge.key,
@@ -1931,7 +1973,20 @@ window.__ModuleLoader__.load({
         }
       }, [t, computeBezierWires]);
 
+      const runCatchupRef = useRef(runCatchupVisuals);
+      runCatchupRef.current = runCatchupVisuals;
+
       useEffect(() => {
+        sessionGenRef.current += 1;
+        teamBusyRef.current = false;
+        setTeamBusy(false);
+        clearTimeout(lineageTimer.current);
+        lineageTimer.current = 0;
+        const timers = uiTimers.current;
+        Object.keys(timers).forEach((key) => {
+          clearTimeout(timers[key]);
+          delete timers[key];
+        });
         cleanupFlights();
         clearReplayTimers();
         hideTip();
@@ -1958,24 +2013,56 @@ window.__ModuleLoader__.load({
         const curTasks = latestModelRef.current && latestModelRef.current.sessionId === sessionId
           ? latestModelRef.current.tasks
           : EMPTY;
-        const saved = awaySnapshots.get(sessionId);
-        const now = Date.now();
-        if (saved && saved.hiddenAt && now - saved.hiddenAt >= AWAY_MIN_MS) {
-          const diff = diffCatchup(saved.snapshot, curTasks);
-          if (diff.totalChanges > 0) runCatchupVisuals(diff);
-        }
-        const putVisibleSnapshot = (tasks) => {
+        const putVisibleSnapshot = (tasks, pendingSince) => {
           awaySnapshots.delete(sessionId);
-          awaySnapshots.set(sessionId, { snapshot: snapshotTaskStates(tasks), hiddenAt: null });
+          awaySnapshots.set(sessionId, {
+            snapshot: snapshotTaskStates(tasks),
+            hiddenAt: null,
+            pendingSince: pendingSince === undefined ? null : pendingSince,
+          });
           while (awaySnapshots.size > FALLBACK_LIMIT) {
             awaySnapshots.delete(awaySnapshots.keys().next().value);
           }
         };
         const stampHidden = () => {
           const entry = awaySnapshots.get(sessionId);
-          if (entry && !entry.hiddenAt) entry.hiddenAt = Date.now();
+          if (entry && entry.hiddenAt === null) {
+            entry.hiddenAt = Date.now();
+            entry.pendingSince = null;
+          }
         };
-        putVisibleSnapshot(curTasks);
+        const handleReturn = (saved, freshTasks) => {
+          const now = Date.now();
+          if (saved && saved.hiddenAt !== null && now - saved.hiddenAt >= AWAY_MIN_MS) {
+            const diff = diffCatchup(saved.snapshot, freshTasks);
+            if (diff.totalChanges > 0) {
+              runCatchupRef.current(diff);
+              putVisibleSnapshot(freshTasks, null);
+              return;
+            }
+            /* On hosts without live projection frames, returning from away can
+               precede the next pull. Keep the away snapshot for a short grace
+               window and ask the watcher to pull immediately. */
+            saved.hiddenAt = null;
+            saved.pendingSince = now;
+            requestSettle(sessionId);
+            return;
+          }
+          putVisibleSnapshot(freshTasks, null);
+        };
+
+        const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const saved = awaySnapshots.get(sessionId);
+        if (isHidden) {
+          if (!saved) {
+            putVisibleSnapshot(curTasks, null);
+            stampHidden();
+          } else {
+            stampHidden();
+          }
+        } else {
+          handleReturn(saved, curTasks);
+        }
 
         if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
           return stampHidden;
@@ -1988,11 +2075,7 @@ window.__ModuleLoader__.load({
             const freshTasks = latestModelRef.current && latestModelRef.current.sessionId === sessionId
               ? latestModelRef.current.tasks
               : EMPTY;
-            if (cur && cur.hiddenAt && Date.now() - cur.hiddenAt >= AWAY_MIN_MS) {
-              const diff = diffCatchup(cur.snapshot, freshTasks);
-              if (diff.totalChanges > 0) runCatchupVisuals(diff);
-            }
-            putVisibleSnapshot(freshTasks);
+            handleReturn(cur, freshTasks);
           }
         };
         document.addEventListener('visibilitychange', onVis);
@@ -2000,15 +2083,26 @@ window.__ModuleLoader__.load({
           document.removeEventListener('visibilitychange', onVis);
           stampHidden();
         };
-      }, [hasVisibleBoard, sessionId, runCatchupVisuals]);
+      }, [hasVisibleBoard, sessionId]);
 
       useEffect(() => {
         if (!hasVisibleBoard) return;
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         const cur = awaySnapshots.get(sessionId);
-        if (cur && cur.hiddenAt === null) {
-          cur.snapshot = snapshotTaskStates(model.tasks);
+        if (!cur || cur.hiddenAt !== null) return;
+        if (cur.pendingSince !== null) {
+          if (Date.now() - cur.pendingSince <= CATCHUP_GRACE_MS) {
+            const diff = diffCatchup(cur.snapshot, model.tasks);
+            if (diff.totalChanges > 0) {
+              cur.pendingSince = null;
+              cur.snapshot = snapshotTaskStates(model.tasks);
+              runCatchupRef.current(diff);
+            }
+            return;
+          }
+          cur.pendingSince = null;
         }
+        cur.snapshot = snapshotTaskStates(model.tasks);
       }, [hasVisibleBoard, sessionId, model.tasks]);
 
       const runConstellationReplay = useCallback(() => {
@@ -2096,11 +2190,21 @@ window.__ModuleLoader__.load({
               });
             });
             if (edges.length) {
-              const nextRelays = computeBezierWires(rootRef.current, edges);
-              if (nextRelays.length) {
-                setRelayWires(nextRelays);
-                clearTimeout(uiTimers.current.relay);
-                uiTimers.current.relay = setTimeout(() => setRelayWires(EMPTY), 920);
+              const fireRelay = () => {
+                const nextRelays = computeBezierWires(rootRef.current, edges);
+                if (nextRelays.length) {
+                  setRelayWires(nextRelays);
+                  clearTimeout(uiTimers.current.relay);
+                  uiTimers.current.relay = setTimeout(() => setRelayWires(EMPTY), 920);
+                }
+              };
+              clearTimeout(uiTimers.current.relayDelay);
+              /* Wait for the cross-lane FLIP flight to land (and any all-done
+                 debrief strip transition to settle) before shooting the wire. */
+              if (activeFlightsRef.current.length > 0) {
+                uiTimers.current.relayDelay = setTimeout(fireRelay, 440);
+              } else {
+                fireRelay();
               }
             }
           }
@@ -2189,7 +2293,15 @@ window.__ModuleLoader__.load({
       const toggleTask = useCallback((taskId) => {
         if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
           const sel = window.getSelection();
-          if (sel && sel.toString().trim().length > 0) return;
+          if (sel && sel.toString().trim().length > 0) {
+            const root = rootRef.current;
+            const node = sel.anchorNode;
+            if (root && node && typeof root.querySelectorAll === 'function') {
+              const card = Array.from(root.querySelectorAll('.tkb-card'))
+                .find((element) => element.getAttribute('data-task-id') === taskId);
+              if (card && typeof card.contains === 'function' && card.contains(node)) return;
+            }
+          }
         }
         setExpandedId((current) => (current === taskId ? null : taskId));
         setLineageId(null);
@@ -2275,10 +2387,27 @@ window.__ModuleLoader__.load({
         if (position < 0) return;
         let next = null;
         if (event.key === 'ArrowDown') {
-          next = current[position + 1] || cardsIn(laneIndex + 1)[0] || null;
+          next = current[position + 1] || null;
+          if (!next) {
+            for (let cursor = laneIndex + 1; cursor < lanes.length; cursor += 1) {
+              const candidates = cardsIn(cursor);
+              if (candidates.length) {
+                next = candidates[0];
+                break;
+              }
+            }
+          }
         } else if (event.key === 'ArrowUp') {
-          const previous = cardsIn(laneIndex - 1);
-          next = current[position - 1] || (previous.length ? previous[previous.length - 1] : null);
+          next = current[position - 1] || null;
+          if (!next) {
+            for (let cursor = laneIndex - 1; cursor >= 0; cursor -= 1) {
+              const candidates = cardsIn(cursor);
+              if (candidates.length) {
+                next = candidates[candidates.length - 1];
+                break;
+              }
+            }
+          }
         } else {
           const step = event.key === 'ArrowRight' ? 1 : -1;
           for (let cursor = laneIndex + step; cursor >= 0 && cursor < lanes.length; cursor += step) {
@@ -2468,6 +2597,15 @@ window.__ModuleLoader__.load({
             return dep && dep.status !== 'completed';
           });
         const showDeps = task.status === 'pending' && !task.ready && blockers.length > 0;
+        const orderedBlockers = showDeps
+          ? blockers.slice().sort((left, right) => {
+            const ld = model.map.get(left) && model.map.get(left).status === 'completed' ? 1 : 0;
+            const rd = model.map.get(right) && model.map.get(right).status === 'completed' ? 1 : 0;
+            return ld - rd;
+          })
+          : EMPTY;
+        const visibleBlockers = orderedBlockers.slice(0, 2);
+        const hiddenBlockers = orderedBlockers.slice(2);
         const live = task.status === 'in_progress' && running;
 
         let className = 'tkb-card';
@@ -2552,6 +2690,7 @@ window.__ModuleLoader__.load({
         h('button', {
           type: 'button',
           className: 'tkb-card__hit',
+          title: expanded ? undefined : task.subject,
           'aria-expanded': expanded,
           'aria-label': t('a11y.task', { id: '#' + shortId(task.id), subject: task.subject, status }),
           onClick: () => toggleTask(task.id),
@@ -2568,9 +2707,80 @@ window.__ModuleLoader__.load({
               title: task.ready ? t('card.ready') : t('card.blocked'),
             }, task.ready ? t('card.ready') : t('card.blockedShort'))
             : null,
+          task.status !== 'completed' && warnings.length > 0
+            ? h('span', {
+              className: 'tkb-conflict',
+              onClick: () => toggleTask(task.id),
+              onPointerEnter: (event) => {
+                const peers = new Set([task.id]);
+                warnings.forEach((msg) => {
+                  const matches = String(msg || '').match(/task-\d+/g);
+                  if (matches) matches.forEach((m) => { if (model.map.has(m)) peers.add(m); });
+                });
+                if (peers.size === 1 && Array.isArray(task.writeScopes) && task.writeScopes.length > 0) {
+                  model.tasks.forEach((other) => {
+                    if (!other || other.id === task.id || other.status === 'completed') return;
+                    if (!Array.isArray(other.writeScopes) || other.writeScopes.length === 0) return;
+                    const overlaps = task.writeScopes.some((mine) => other.writeScopes.some((theirs) => scopesOverlap(mine, theirs)));
+                    if (overlaps) peers.add(other.id);
+                  });
+                }
+                if (peers.size > 1) setConflictPair(peers);
+                queueTip(
+                  event.currentTarget,
+                  t('card.writeScopes'),
+                  warnings[0],
+                );
+              },
+              onPointerLeave: () => {
+                setConflictPair(null);
+                hideTip();
+              },
+            }, h(WarnIcon, { className: 'tkb-conflict__icon' }))
+            : null,
+          stall && (stall.kind === 'stalled' || stall.kind === 'error')
+            ? h('span', {
+              className: 'tkb-stall',
+              'data-kind': stall.kind,
+              onClick: () => toggleTask(task.id),
+              onPointerEnter: (event) => queueTip(
+                event.currentTarget,
+                stall.kind === 'error' ? t('card.failed') : t('card.stalled'),
+                stall.kind === 'error' ? (stall.reason || mateStatusText(mateInfo, running, t)) : t('card.stalledSub'),
+              ),
+              onPointerLeave: hideTip,
+            }, stall.kind === 'error' ? t('card.failed') : t('card.stalled'))
+            : null,
+          stall && stall.kind === 'long'
+            ? h('span', {
+              className: 'tkb-elapsed',
+              onClick: () => toggleTask(task.id),
+              onPointerEnter: (event) => queueTip(
+                event.currentTarget,
+                t('card.elapsedSub', { min: stall.minutes }),
+                '',
+              ),
+              onPointerLeave: hideTip,
+            }, t('card.elapsed', { min: stall.minutes }))
+            : null,
+          openDownstream.length > 0
+            ? h('span', {
+              className: 'tkb-unlocks',
+              'data-critical': openDownstream.length >= 2 ? '' : undefined,
+              onClick: () => toggleTask(task.id),
+              onPointerEnter: (event) => queueTip(
+                event.currentTarget,
+                t('card.blocks'),
+                openDownstream.map((id) => '#' + shortId(id)).join(' · '),
+              ),
+              onPointerLeave: hideTip,
+            },
+            h(DownIcon, { className: 'tkb-unlocks__icon' }),
+            String(openDownstream.length))
+            : null,
           showDeps ? h(DepArrowIcon, { className: 'tkb-card__deps-arrow' }) : null,
           showDeps
-            ? blockers.map((depId) => {
+            ? visibleBlockers.map((depId) => {
               const related = model.map.get(depId);
               const done = !!related && related.status === 'completed';
               return h('button', {
@@ -2602,64 +2812,18 @@ window.__ModuleLoader__.load({
               }, '#' + shortId(depId));
             })
             : null,
-          openDownstream.length > 0
+          hiddenBlockers.length > 0
             ? h('span', {
-              className: 'tkb-unlocks',
-              'data-critical': openDownstream.length >= 2 ? '' : undefined,
+              className: 'tkb-dep-more',
+              onClick: () => toggleTask(task.id),
               onPointerEnter: (event) => queueTip(
                 event.currentTarget,
-                t('card.blocks'),
-                openDownstream.map((id) => '#' + shortId(id)).join(' · '),
+                t('card.blockedBy'),
+                hiddenBlockers.map((id) => '#' + shortId(id)).join(' · '),
+                { keepLineage: true },
               ),
               onPointerLeave: hideTip,
-            },
-            h(DownIcon, { className: 'tkb-unlocks__icon' }),
-            String(openDownstream.length))
-            : null,
-          stall && (stall.kind === 'stalled' || stall.kind === 'error')
-            ? h('span', {
-              className: 'tkb-stall',
-              'data-kind': stall.kind,
-              onPointerEnter: (event) => queueTip(
-                event.currentTarget,
-                stall.kind === 'error' ? t('card.failed') : t('card.stalled'),
-                stall.kind === 'error' ? (stall.reason || mateStatusText(mateInfo, running, t)) : t('card.stalledSub'),
-              ),
-              onPointerLeave: hideTip,
-            }, stall.kind === 'error' ? t('card.failed') : t('card.stalled'))
-            : null,
-          stall && stall.kind === 'long'
-            ? h('span', {
-              className: 'tkb-elapsed',
-              onPointerEnter: (event) => queueTip(
-                event.currentTarget,
-                t('card.elapsedSub', { min: stall.minutes }),
-                '',
-              ),
-              onPointerLeave: hideTip,
-            }, t('card.elapsed', { min: stall.minutes }))
-            : null,
-          task.status !== 'completed' && warnings.length > 0
-            ? h('span', {
-              className: 'tkb-conflict',
-              onPointerEnter: (event) => {
-                const peers = new Set([task.id]);
-                warnings.forEach((msg) => {
-                  const matches = String(msg || '').match(/task-\d+/g);
-                  if (matches) matches.forEach((m) => { if (model.map.has(m)) peers.add(m); });
-                });
-                if (peers.size > 1) setConflictPair(peers);
-                queueTip(
-                  event.currentTarget,
-                  t('card.writeScopes'),
-                  warnings[0],
-                );
-              },
-              onPointerLeave: () => {
-                setConflictPair(null);
-                hideTip();
-              },
-            }, h(WarnIcon, { className: 'tkb-conflict__icon' }))
+            }, '+' + hiddenBlockers.length)
             : null),
         h('span', { className: 'tkb-card__owner' }, ownerChildren),
         h('div', { className: 'tkb-card__title', title: task.subject }, task.subject),
@@ -2742,16 +2906,17 @@ window.__ModuleLoader__.load({
 
       const debriefCopied = copiedState && copiedState.key === 'debrief' && copiedState.ok;
       const debriefFailed = copiedState && copiedState.key === 'debrief' && !copiedState.ok;
+      const debriefMatesCount = crit ? Math.max(1, participantNames(model, t).length) : 0;
       const debriefText = crit
         ? (crit.scopes.length
           ? t('debrief.summary', {
             depth: crit.depth,
-            mates: Math.max(1, model.mates.length),
+            mates: debriefMatesCount,
             scopes: crit.scopes.length,
           })
           : t('debrief.summaryNoScope', {
             depth: crit.depth,
-            mates: Math.max(1, model.mates.length),
+            mates: debriefMatesCount,
           }))
         : '';
 
@@ -2793,6 +2958,7 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 'tkb-slot',
             'data-s': segment.state,
+            'data-static': segment.task ? undefined : '',
             style: { flexGrow: segment.count != null ? segment.count : 1 },
             tabIndex: -1,
             'aria-hidden': 'true',
@@ -3612,7 +3778,7 @@ window.__ModuleLoader__.load({
   font-variant-numeric: tabular-nums;
 }
 .tkb-root[data-alldone] .tkb-score__done {
-  color: var(--tkb-c-done);
+  color: color-mix(in srgb, var(--tkb-c-done) 58%, var(--dsw-alias-label-primary));
 }
 
 /* 顶部进度条（校准游标槽） */
@@ -3655,6 +3821,7 @@ window.__ModuleLoader__.load({
   appearance: none;
   transition: flex-grow var(--tkb-d3) var(--tkb-ease);
 }
+.tkb-slot[data-static] { cursor: default; }
 .tkb-slot::before {
   content: "";
   position: absolute;
@@ -3835,7 +4002,7 @@ window.__ModuleLoader__.load({
   margin: 0 0 8px;
   font-size: 11px;
   line-height: 1.4;
-  color: var(--dsw-alias-state-error-primary);
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 85%, var(--dsw-alias-label-primary));
 }
 .tkb-team__actions { display: flex; justify-content: flex-end; gap: 6px; }
 .tkb-team__ghost,
@@ -3919,8 +4086,8 @@ window.__ModuleLoader__.load({
   font-weight: 500;
 }
 .tkb-mc.is-pinned .tkb-mate {
-  background: color-mix(in srgb, var(--tkb-c-active) 25%, var(--dsw-alias-bg-layer-2));
-  color: var(--tkb-c-active);
+  background: color-mix(in srgb, var(--tkb-c-active) 18%, var(--dsw-alias-bg-layer-2));
+  color: color-mix(in srgb, var(--tkb-c-active) 55%, var(--dsw-alias-label-primary));
   box-shadow: 0 0 0 2px var(--tkb-c-active), 0 4px 12px color-mix(in srgb, var(--tkb-c-active) 35%, transparent);
 }
 
@@ -4137,7 +4304,7 @@ window.__ModuleLoader__.load({
   padding: 8px 10px;
   border-radius: var(--dsw-radius-md);
   font-size: 12px;
-  color: var(--tkb-c-error);
+  color: color-mix(in srgb, var(--tkb-c-error) 85%, var(--dsw-alias-label-primary));
   background: color-mix(in srgb, var(--tkb-c-error) 8%, var(--dsw-alias-bg-base));
   border: 1px solid color-mix(in srgb, var(--tkb-c-error) 22%, transparent);
 }
@@ -4641,6 +4808,20 @@ window.__ModuleLoader__.load({
 .tkb-dep[data-done]:hover {
   background: var(--dsw-alias-interactive-bg-hover);
 }
+.tkb-dep-more {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  pointer-events: auto;
+  font-family: var(--tkb-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary);
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 6%, var(--dsw-alias-bg-base));
+}
 .tkb-unlocks {
   flex: none;
   display: inline-flex;
@@ -4831,7 +5012,7 @@ window.__ModuleLoader__.load({
   border-radius: var(--dsw-radius-sm);
   border-left: 2.5px solid var(--tkb-c-warn);
   background: var(--dsw-alias-state-warn-tertiary);
-  color: var(--dsw-alias-state-warn-label);
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-label) 60%, var(--dsw-alias-label-primary));
   font-size: 11.5px;
   line-height: 1.5;
 }
@@ -5411,6 +5592,8 @@ window.__ModuleLoader__.load({
         detectStall,
         diffCatchup,
         computeCriticalPath,
+        scopesOverlap,
+        participantNames,
         buildSteerPrompt,
         buildDebriefMarkdown,
         disableTeam,

@@ -322,7 +322,7 @@ button { font: inherit; }
   font-variant-numeric: tabular-nums;
 }
 .tkb-root[data-alldone] .tkb-score__done {
-  color: var(--tkb-c-done);
+  color: color-mix(in srgb, var(--tkb-c-done) 58%, var(--dsw-alias-label-primary));
 }
 
 /* 顶部进度条（校准游标槽） */
@@ -365,6 +365,7 @@ button { font: inherit; }
   appearance: none;
   transition: flex-grow var(--tkb-d3) var(--tkb-ease);
 }
+.tkb-slot[data-static] { cursor: default; }
 .tkb-slot::before {
   content: "";
   position: absolute;
@@ -545,7 +546,7 @@ button { font: inherit; }
   margin: 0 0 8px;
   font-size: 11px;
   line-height: 1.4;
-  color: var(--dsw-alias-state-error-primary);
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 85%, var(--dsw-alias-label-primary));
 }
 .tkb-team__actions { display: flex; justify-content: flex-end; gap: 6px; }
 .tkb-team__ghost,
@@ -629,8 +630,8 @@ button { font: inherit; }
   font-weight: 500;
 }
 .tkb-mc.is-pinned .tkb-mate {
-  background: color-mix(in srgb, var(--tkb-c-active) 25%, var(--dsw-alias-bg-layer-2));
-  color: var(--tkb-c-active);
+  background: color-mix(in srgb, var(--tkb-c-active) 18%, var(--dsw-alias-bg-layer-2));
+  color: color-mix(in srgb, var(--tkb-c-active) 55%, var(--dsw-alias-label-primary));
   box-shadow: 0 0 0 2px var(--tkb-c-active), 0 4px 12px color-mix(in srgb, var(--tkb-c-active) 35%, transparent);
 }
 
@@ -847,7 +848,7 @@ button { font: inherit; }
   padding: 8px 10px;
   border-radius: var(--dsw-radius-md);
   font-size: 12px;
-  color: var(--tkb-c-error);
+  color: color-mix(in srgb, var(--tkb-c-error) 85%, var(--dsw-alias-label-primary));
   background: color-mix(in srgb, var(--tkb-c-error) 8%, var(--dsw-alias-bg-base));
   border: 1px solid color-mix(in srgb, var(--tkb-c-error) 22%, transparent);
 }
@@ -1351,6 +1352,20 @@ button { font: inherit; }
 .tkb-dep[data-done]:hover {
   background: var(--dsw-alias-interactive-bg-hover);
 }
+.tkb-dep-more {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  pointer-events: auto;
+  font-family: var(--tkb-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary);
+  background: color-mix(in srgb, var(--dsw-alias-label-primary) 6%, var(--dsw-alias-bg-base));
+}
 .tkb-unlocks {
   flex: none;
   display: inline-flex;
@@ -1541,7 +1556,7 @@ button { font: inherit; }
   border-radius: var(--dsw-radius-sm);
   border-left: 2.5px solid var(--tkb-c-warn);
   background: var(--dsw-alias-state-warn-tertiary);
-  color: var(--dsw-alias-state-warn-label);
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-label) 60%, var(--dsw-alias-label-primary));
   font-size: 11.5px;
   line-height: 1.5;
 }
@@ -3223,7 +3238,10 @@ function createBoard(mount) {
   /* --- 交互：展开 / 跳转 / 按人聚焦 / 依赖链 --- */
   function toggle(id) {
     const sel = window.getSelection && window.getSelection();
-    if (sel && sel.toString().trim().length > 0) return;
+    if (sel && sel.toString().trim().length > 0) {
+      const targetCard = cards.get(id);
+      if (targetCard && sel.anchorNode && targetCard.contains(sel.anchorNode)) return;
+    }
     const was = expandedId;
     expandedId = was === id ? null : id;
     if (was && cards.get(was)) {
@@ -3293,10 +3311,18 @@ function createBoard(mount) {
       c1 = [x1 + dir * k, s.cy];
       c2 = [x2 - dir * k, e.cy];
     } else {
-      x1 = s.r - 6; x2 = e.r - 6;
       const k = 26 + Math.min(40, Math.abs(e.cy - s.cy) * .15);
-      c1 = [x1 + k, s.cy];
-      c2 = [x2 + k, e.cy];
+      const rightmost = Math.max(s.r, e.r);
+      if (rightmost + k * .8 > rr.width) {
+        x1 = Math.max(4, s.l + 6); x2 = Math.max(4, e.l + 6);
+        const lk = Math.min(k, Math.max(14, Math.min(s.l, e.l) - 2));
+        c1 = [x1 - lk, s.cy];
+        c2 = [x2 - lk, e.cy];
+      } else {
+        x1 = s.r - 6; x2 = e.r - 6;
+        c1 = [x1 + k, s.cy];
+        c2 = [x2 + k, e.cy];
+      }
     }
     const off = s.off || e.off;
     const path = document.createElementNS(SVGNS, 'path');

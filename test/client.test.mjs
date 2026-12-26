@@ -431,5 +431,34 @@ test('nextClockDelay schedules exact stall and minute boundaries without idle po
   assert.equal(nextClockDelay(idleModel, clock2, t0 + 5_000), Infinity, 'already stalled tasks need no further timer');
 });
 
+test('scopesOverlap matches exact, nested and glob scopes without false prefix hits', () => {
+  const { scopesOverlap } = loadClient();
+  assert.equal(scopesOverlap('src/auth.ts', './src/auth.ts'), true);
+  assert.equal(scopesOverlap('src\\auth', 'src/auth/login.ts'), true);
+  assert.equal(scopesOverlap('src/auth/*', 'src/auth/session.ts'), true);
+  assert.equal(scopesOverlap('src/auth', 'src/auth2/login.ts'), false, 'sibling prefix must not collide');
+  assert.equal(scopesOverlap('', 'src/auth.ts'), false);
+});
+
+test('participantNames counts actual task owners instead of unrelated subagentCatalog entries', () => {
+  const { normalizeTeam, buildModel, participantNames, buildDebriefMarkdown, computeCriticalPath } = loadClient();
+  const team = normalizeTeam({
+    enabled: true,
+    tasks: [
+      { id: 'task-1', revision: 2, subject: 'Spec', description: '', status: 'completed', blockedBy: [], writeScopes: [], ownerId: 'S-b', ownerName: 'Bob', ready: true, writeScopeWarnings: [] },
+    ],
+  }, 'S-lead');
+  const catalog = [
+    { id: 'S-b', label: 'Bob' },
+    { id: 'S-extra-1', label: 'Explorer 1' },
+    { id: 'S-extra-2', label: 'Explorer 2' },
+  ];
+  const model = buildModel(team, catalog, new Map(), {}, 'S-lead');
+  assert.deepEqual(participantNames(model, t), ['Bob']);
+  const md = buildDebriefMarkdown(model, computeCriticalPath(model.tasks), (k, v) => (v ? `${k}:${JSON.stringify(v)}` : k));
+  assert.ok(md.includes('Bob') && !md.includes('Explorer 1'));
+});
+
+
 
 

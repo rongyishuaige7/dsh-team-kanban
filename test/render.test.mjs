@@ -94,10 +94,11 @@ function statefulReact() {
 }
 
 /* The host DOM bits the board and watcher touch outside their own tree. */
-function fakeDocument({ columnWidth = 0 } = {}) {
+function fakeDocument({ columnWidth = 0, visibilityState = 'visible' } = {}) {
   const listeners = [];
   return {
     listeners,
+    visibilityState,
     head: { appendChild: () => {} },
     createElement: () => ({ setAttribute: () => {}, remove: () => {} }),
     querySelector: (selector) => (selector === '[data-rightbar-col]'
@@ -208,8 +209,7 @@ function boot(pulledValues, { tabs = [], teamControl = true, teamControlResult =
   return { plugin, slots, effects, opened, closed, teamCalls, tabs, storage, disposers, window, layoutCalls, registered };
 }
 
-function sessionProps(team, { running = false } = {}) {
-  const sessionId = 'S-lead';
+function sessionProps(team, { running = false, sessionId = 'S-lead' } = {}) {
   const listState = {
     byId: { [sessionId]: { origin: 'user', running } },
     projectionsBySession: { [sessionId]: { values: { agentTeam: team } } },
@@ -651,6 +651,245 @@ test('the disable dialog stays open while its request is in flight and shows the
   });
 });
 
+test('switching sessions unlocks the team button and ignores stale disable settlements', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const document = fakeDocument();
+  await withDocument(document, async () => {
+    let settleA;
+    const gateA = new Promise((resolve) => { settleA = resolve; });
+    const react = statefulReact();
+    const { slots } = boot({ agentTeam: rcTeam }, {
+      react,
+      teamControlResult: (sid) => (sid === 'S-A' ? gateA : { ok: true }),
+    });
+    const event = (extra) => ({ stopPropagation: () => {}, preventDefault: () => {}, ...extra });
+    let activeSid = 'S-A';
+    const render = () => react.render(slots['sidebar.right.pane.tab'](sessionProps(rcTeam, { sessionId: activeSid })));
+    try {
+      let tree = render();
+      findByClass(tree, 'tkb-team__btn').props.onClick(event());
+      tree = render();
+      findByClass(tree, 'tkb-team__danger').props.onClick(event());
+      tree = render();
+      assert.ok(findByClass(tree, 'tkb-team__danger').props.disabled, 'S-A request is in flight');
+
+      // Switch to S-B while S-A disable request is still pending.
+      activeSid = 'S-B';
+      render();
+      tree = render();
+      assert.equal(findByClass(tree, 'tkb-team__pop'), null, 'S-B starts with dialog closed');
+      findByClass(tree, 'tkb-team__btn').props.onClick(event());
+      tree = render();
+      assert.ok(findByClass(tree, 'tkb-team__pop'), 'S-B team button is unlocked immediately');
+      assert.ok(!findByClass(tree, 'tkb-team__danger').props.disabled, 'S-B confirm is not stuck busy');
+
+      // S-A fails late; S-B dialog must neither close nor show S-A error.
+      settleA({ ok: false, error: { message: 'stale error from A' } });
+      for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setImmediate(resolve));
+      tree = render();
+      assert.ok(findByClass(tree, 'tkb-team__pop'), 'S-B dialog remains open');
+      assert.equal(findByClass(tree, 'tkb-team__err'), null, 'S-B must not show S-A error');
+    } finally {
+      react.unmount();
+    }
+  });
+});
+
+test('selection outside the card does not block expanding; selection inside the card still guards it', async () => {
+  const react = statefulReact();
+  const { slots, window } = boot({ agentTeam: rcTeam }, { react });
+  const outsideNode = {};
+  const insideNode = {};
+  let activeAnchor = outsideNode;
+  window.getSelection = () => ({ toString: () => 'selected text', anchorNode: activeAnchor });
+
+  const cardEl = {
+    getAttribute: (name) => (name === 'data-task-id' ? 'task-2' : null),
+    contains: (node) => node === insideNode,
+  };
+  const root = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 680, height: 600 }),
+    querySelectorAll: (selector) => (selector === '.tkb-card' ? [cardEl] : []),
+  };
+  const hostFor = (el) => (el.props.className === 'tkb-root' ? root : null);
+  const props = sessionProps(rcTeam);
+  const findCard = (tree, id) => {
+    let hit = null;
+    renderTree(tree, (el) => { if (!hit && el.props && el.props['data-task-id'] === id) hit = el; });
+    return hit;
+  };
+  try {
+    let tree = react.render(slots['sidebar.right.pane.tab'](props), hostFor);
+    let card2 = findCard(tree, 'task-2');
+    assert.equal(findByClass(card2, 'tkb-card__hit').props.title, 'Beta', 'collapsed hit carries full title tooltip');
+
+    // Selection in chat pane (outside card) must not block expanding via hit or status badge.
+    findByClass(card2, 'tkb-conflict').props.onClick();
+    tree = react.render(slots['sidebar.right.pane.tab'](props), hostFor);
+    card2 = findCard(tree, 'task-2');
+    assert.equal(card2.props['data-expanded'], '', 'clicking status badge expands card despite external selection');
+    assert.equal(findByClass(card2, 'tkb-card__hit').props.title, undefined, 'expanded hit clears redundant title');
+
+    // Selection inside the card itself prevents accidental collapse.
+    activeAnchor = insideNode;
+    findByClass(card2, 'tkb-card__hit').props.onClick();
+    tree = react.render(slots['sidebar.right.pane.tab'](props), hostFor);
+    assert.equal(findCard(tree, 'task-2').props['data-expanded'], '', 'selection inside card still prevents collapse');
+  } finally {
+    react.unmount();
+  }
+});
+
+test('wide rightmost-column DAG wires bow inward so overflow:hidden never clips constellation replay', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const doneTeam = {
+    enabled: true,
+    tasks: [
+      { id: 'task-1', revision: 2, subject: 'One', description: '', status: 'completed', blockedBy: [], writeScopes: [], ownerId: 'S-b', ownerName: 'Bob', ready: true, writeScopeWarnings: [] },
+      { id: 'task-2', revision: 3, subject: 'Two', description: '', status: 'completed', blockedBy: ['task-1'], writeScopes: [], ownerId: 'S-b', ownerName: 'Bob', ready: true, writeScopeWarnings: [] },
+    ],
+  };
+  const laneBody = { getBoundingClientRect: () => ({ left: 454, top: 80, right: 676, bottom: 580, width: 222, height: 500 }) };
+  const makeCard = (id, top) => ({
+    parentElement: laneBody,
+    getAttribute: (name) => (name === 'data-task-id' ? id : null),
+    closest: () => ({ hasAttribute: () => false }),
+    getBoundingClientRect: () => ({ left: 462, top, right: 672, bottom: top + 34, width: 210, height: 34 }),
+  });
+  const root = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 680, bottom: 600, width: 680, height: 600 }),
+    querySelectorAll: (selector) => (selector === '.tkb-card' ? [makeCard('task-1', 100), makeCard('task-2', 160)] : []),
+  };
+  const hostFor = (el) => (el.props.className === 'tkb-root' ? root : null);
+  const react = statefulReact();
+  const { slots } = boot({ agentTeam: doneTeam }, { react });
+  const props = sessionProps(doneTeam);
+  try {
+    let tree = react.render(slots['sidebar.right.pane.tab'](props), hostFor);
+    const replayBtn = findByClass(findByClass(tree, 'tkb-debrief'), 'tkb-debrief__btn');
+    replayBtn.props.onClick();
+    t.mock.timers.tick(350);
+    tree = react.render(slots['sidebar.right.pane.tab'](props), hostFor);
+    const wiresSvg = findByClass(tree, 'tkb-wires');
+    assert.ok(wiresSvg, 'constellation replay renders .tkb-wires');
+    const paths = [];
+    renderTree(wiresSvg, (el) => { if (el.type === 'path' && el.props.d) paths.push(el.props.d); });
+    assert.equal(paths.length, 1);
+    const nums = paths[0].match(/-?\d+(?:\.\d+)?/g).map(Number);
+    // M x1,y1 C c1x,c1y c2x,c2y x2,y2 -> indices 0, 2, 4, 6 are X coordinates
+    for (const x of [nums[0], nums[2], nums[4], nums[6]]) {
+      assert.ok(x >= 0 && x <= 680, `wire x=${x} must stay inside 680px container (d=${paths[0]})`);
+    }
+    assert.ok(nums[2] < nums[0], `rightmost-column wire must bow left (c1x=${nums[2]} < x1=${nums[0]})`);
+  } finally {
+    react.unmount();
+  }
+});
+
+test('narrow blocked cards place conflict ahead of deps and fold excess blockers behind +N', () => {
+  const crowded = {
+    enabled: true,
+    tasks: [
+      { id: 'task-1', revision: 2, subject: 'Done dep', description: '', status: 'completed', blockedBy: [], writeScopes: [], ready: true, writeScopeWarnings: [] },
+      { id: 'task-2', revision: 1, subject: 'Open A', description: '', status: 'in_progress', blockedBy: [], writeScopes: ['src/a.ts'], ownerId: 'S-b', ownerName: 'Bob', ready: true, writeScopeWarnings: [] },
+      { id: 'task-3', revision: 1, subject: 'Open B', description: '', status: 'pending', blockedBy: [], writeScopes: [], ready: true, writeScopeWarnings: [] },
+      { id: 'task-4', revision: 1, subject: 'Blocked', description: '', status: 'pending', blockedBy: ['task-1', 'task-2', 'task-3'], writeScopes: ['src/a.ts'], ready: false, writeScopeWarnings: ['scope overlap'] },
+    ],
+  };
+  const { slots } = boot({ agentTeam: crowded });
+  const board = slots['sidebar.right.pane.tab'](sessionProps(crowded));
+  let card4 = null;
+  renderTree(board, (el) => { if (!card4 && el.props && el.props['data-task-id'] === 'task-4') card4 = el; });
+  const depsRow = findByClass(card4, 'tkb-card__deps');
+  const order = [];
+  renderTree(depsRow, (el) => {
+    if (el.props && typeof el.props.className === 'string') {
+      const cls = el.props.className.split(' ')[0];
+      if (['tkb-badge', 'tkb-conflict', 'tkb-dep', 'tkb-dep-more'].includes(cls)) order.push(cls);
+    }
+  });
+  assert.deepEqual(order, ['tkb-badge', 'tkb-conflict', 'tkb-dep', 'tkb-dep', 'tkb-dep-more']);
+  assert.equal(textOf(findByClass(depsRow, 'tkb-dep-more')).trim(), '+1');
+  const shownDeps = [];
+  renderTree(depsRow, (el) => { if (el.props && el.props.className === 'tkb-dep') shownDeps.push(textOf(el).trim()); });
+  assert.deepEqual(shownDeps, ['#2', '#3'], 'open blockers take priority over completed ones');
+});
+
+test('ArrowDown and ArrowUp skip empty middle lanes during keyboard navigation', () => {
+  const gapTeam = {
+    enabled: true,
+    tasks: [
+      { id: 'task-1', revision: 1, subject: 'Pending one', description: '', status: 'pending', blockedBy: [], writeScopes: [], ready: true, writeScopeWarnings: [] },
+      { id: 'task-2', revision: 2, subject: 'Done one', description: '', status: 'completed', blockedBy: [], writeScopes: [], ready: true, writeScopeWarnings: [] },
+    ],
+  };
+  const focused = [];
+  const makeHit = (id) => ({
+    id,
+    classList: { contains: (c) => c === 'tkb-card__hit' },
+    focus: () => focused.push(id),
+    scrollIntoView: () => {},
+  });
+  const hit1 = makeHit('task-1');
+  const hit2 = makeHit('task-2');
+  const lane0 = { hasAttribute: () => false, querySelectorAll: () => [hit1] };
+  const lane1 = { hasAttribute: () => false, querySelectorAll: () => [] };
+  const lane2 = { hasAttribute: () => false, querySelectorAll: () => [hit2] };
+  hit1.closest = () => lane0;
+  hit2.closest = () => lane2;
+  const grid = { querySelectorAll: () => [lane0, lane1, lane2] };
+  const react = statefulReact();
+  const { slots } = boot({ agentTeam: gapTeam }, { react });
+  const tree = react.render(slots['sidebar.right.pane.tab'](sessionProps(gapTeam)), (el) => (el.props.className === 'tkb-lanes' ? grid : null));
+  try {
+    tree.props.onKeyDown({ key: 'ArrowDown', target: hit1, preventDefault: () => {} });
+    tree.props.onKeyDown({ key: 'ArrowUp', target: hit2, preventDefault: () => {} });
+    assert.deepEqual(focused, ['task-2', 'task-1']);
+  } finally {
+    react.unmount();
+  }
+});
+
+test('returning from away triggers catch-up once the delayed pull lands within the grace window', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const document = fakeDocument({ visibilityState: 'visible' });
+  await withDocument(document, async () => {
+    const react = statefulReact();
+    const { slots } = boot({ agentTeam: rcTeam }, { react });
+    let team = rcTeam;
+    const render = () => react.render(slots['sidebar.right.pane.tab'](sessionProps(team)));
+    try {
+      render();
+      document.visibilityState = 'hidden';
+      document.listeners.filter((l) => l.type === 'visibilitychange').forEach((l) => l.listener());
+      t.mock.timers.tick(5000);
+
+      // User returns before the next pull has landed (still stale `rcTeam`).
+      document.visibilityState = 'visible';
+      document.listeners.filter((l) => l.type === 'visibilitychange').forEach((l) => l.listener());
+      let tree = render();
+      assert.equal(findByClass(tree, 'tkb-catchup').props['data-open'], undefined, 'no catch-up yet while data is stale');
+
+      // 800ms later the pull lands with task-2 completed and task-3 unlocked.
+      t.mock.timers.tick(800);
+      team = {
+        ...rcTeam,
+        tasks: rcTeam.tasks.map((task) => {
+          if (task.id === 'task-2') return { ...task, status: 'completed', revision: 4 };
+          if (task.id === 'task-3') return { ...task, ready: true, revision: 2 };
+          return task;
+        }),
+      };
+      tree = render();
+      tree = render();
+      const catchup = findByClass(tree, 'tkb-catchup');
+      assert.equal(catchup.props['data-open'], '', 'delayed pull within grace window triggers catch-up pill');
+    } finally {
+      react.unmount();
+    }
+  });
+});
+
 test('disabling the team calls the only exposed remote method', async () => {
   const { plugin, teamCalls, storage } = boot({ agentTeam: rcTeam });
   await plugin.__internals.disableTeam('S-lead');
@@ -1026,7 +1265,19 @@ test('CSS adheres to host token whitelist and maintains semantic color protectio
   assert.ok(completedCardRule, 'completed card rule must exist');
   assert.match(completedCardRule[1], /var\(--dsw-alias-border-l2\)\s*40%/, 'completed card must use border-l2 40% for subtle boundary');
 
-  // 8. No orphaned keyframes
+  // 8. Contrast-hardened text surfaces (warnline, alldone score, error banner, team error, pinned mate)
+  const warnlineRule = css.match(/\.tkb-warnline\s*\{([^}]+)\}/);
+  assert.ok(warnlineRule && /color-mix\(in srgb, var\(--dsw-alias-state-warn-label\) 60%, var\(--dsw-alias-label-primary\)\)/.test(warnlineRule[1]), 'warnline must mix warn-label 60% with label-primary for WCAG AA');
+  const alldoneScoreRule = css.match(/\.tkb-root\[data-alldone\]\s+\.tkb-score__done\s*\{([^}]+)\}/);
+  assert.ok(alldoneScoreRule && /color-mix\(in srgb, var\(--tkb-c-done\) 58%, var\(--dsw-alias-label-primary\)\)/.test(alldoneScoreRule[1]), 'alldone score must mix done green 58% with label-primary for WCAG AA');
+  const bannerBoxRule = css.match(/\.tkb-banner__box\s*\{([^}]+)\}/);
+  assert.ok(bannerBoxRule && /color-mix\(in srgb, var\(--tkb-c-error\) 85%, var\(--dsw-alias-label-primary\)\)/.test(bannerBoxRule[1]), 'banner box must mix error red 85% with label-primary for WCAG AA');
+  const teamErrRule = css.match(/\.tkb-team__err\s*\{([^}]+)\}/);
+  assert.ok(teamErrRule && /color-mix\(in srgb, var\(--dsw-alias-state-error-primary\) 85%, var\(--dsw-alias-label-primary\)\)/.test(teamErrRule[1]), 'team error must mix error red 85% with label-primary for WCAG AA');
+  const pinnedMateRule = css.match(/\.tkb-mc\.is-pinned\s+\.tkb-mate\s*\{([^}]+)\}/);
+  assert.ok(pinnedMateRule && /color-mix\(in srgb, var\(--tkb-c-active\) 55%, var\(--dsw-alias-label-primary\)\)/.test(pinnedMateRule[1]), 'pinned mate must mix active blue 55% with label-primary for WCAG AA');
+
+  // 9. No orphaned keyframes
   const keyframesDefs = [...css.matchAll(/@keyframes\s+([a-z0-9-]+)/g)].map((m) => m[1]);
   assert.ok(keyframesDefs.length > 0, 'keyframes definitions should exist');
   for (const name of keyframesDefs) {
@@ -1128,47 +1379,48 @@ function mix(c1, c2, p1) {
 }
 
 test('semantic elements satisfy WCAG AA / non-text mathematical contrast thresholds', () => {
-  // 1. Danger button text (85% error red + 15% label-primary) against popup background (bg-layer-2)
-  const lightDangerText = mix(parseHex(HOST_FIXTURE.light['--dsw-alias-state-error-primary']), parseHex(HOST_FIXTURE.light['--dsw-alias-label-primary']), 0.85);
-  const lightDangerCR = cr(lightDangerText, parseHex(HOST_FIXTURE.light['--dsw-alias-bg-layer-2']));
-  assert.ok(lightDangerCR >= 4.5, `light danger text contrast ${lightDangerCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
+  // 1. Danger button & error message text (85% error red + 15% label-primary) against popup/banner surfaces
+  for (const mode of ['light', 'dark']) {
+    const tokens = HOST_FIXTURE[mode];
+    const dangerText = mix(parseHex(tokens['--dsw-alias-state-error-primary']), parseHex(tokens['--dsw-alias-label-primary']), 0.85);
+    const dangerCR = cr(dangerText, parseHex(tokens['--dsw-alias-bg-layer-2']));
+    assert.ok(dangerCR >= 4.5, `${mode} danger/team__err contrast ${dangerCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
 
-  const darkDangerText = mix(parseHex(HOST_FIXTURE.dark['--dsw-alias-state-error-primary']), parseHex(HOST_FIXTURE.dark['--dsw-alias-label-primary']), 0.85);
-  const darkDangerCR = cr(darkDangerText, parseHex(HOST_FIXTURE.dark['--dsw-alias-bg-layer-2']));
-  assert.ok(darkDangerCR >= 4.5, `dark danger text contrast ${darkDangerCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
+    const bannerBg = mix(parseHex(tokens['--dsw-alias-state-error-primary']), parseHex(tokens['--dsw-alias-bg-base']), 0.08);
+    const bannerCR = cr(dangerText, bannerBg);
+    assert.ok(bannerCR >= 4.5, `${mode} banner title contrast ${bannerCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
 
-  // 2. Ready badge text (75% tech blue + 25% label) against business-tertiary background
-  const readyText = mix(parseHex(HOST_FIXTURE.light['--dsw-alias-state-business-primary']), parseHex(HOST_FIXTURE.light['--dsw-alias-label-primary']), 0.75);
-  const readyCR = cr(readyText, parseHex(HOST_FIXTURE.light['--dsw-alias-state-business-tertiary']));
-  assert.ok(readyCR >= 4.5, `ready badge text contrast ${readyCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
+    // 2. Ready badge text (75% tech blue + 25% label) against business-tertiary background
+    const readyText = mix(parseHex(tokens['--dsw-alias-state-business-primary']), parseHex(tokens['--dsw-alias-label-primary']), 0.75);
+    const readyCR = cr(readyText, parseHex(tokens['--dsw-alias-state-business-tertiary']));
+    assert.ok(readyCR >= 4.5, `${mode} ready badge contrast ${readyCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
 
-  // 3. Blocked badge text (60% warn amber + 40% label) against warn-tertiary background
-  const blockedText = mix(parseHex(HOST_FIXTURE.light['--dsw-alias-state-warn-label']), parseHex(HOST_FIXTURE.light['--dsw-alias-label-primary']), 0.6);
-  const blockedCR = cr(blockedText, parseHex(HOST_FIXTURE.light['--dsw-alias-state-warn-tertiary']));
-  assert.ok(blockedCR >= 4.5, `blocked badge text contrast ${blockedCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
+    // 3. Blocked badge & warnline text (60% warn amber + 40% label) against warn-tertiary background
+    const warnText = mix(parseHex(tokens['--dsw-alias-state-warn-label']), parseHex(tokens['--dsw-alias-label-primary']), 0.6);
+    const warnCR = cr(warnText, parseHex(tokens['--dsw-alias-state-warn-tertiary']));
+    assert.ok(warnCR >= 4.5, `${mode} blocked/warnline contrast ${warnCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
 
-  // 4. Completed glyph ring (80% success green + 20% label) against white card background and checkmark
-  const doneRing = mix(parseHex(HOST_FIXTURE.light['--dsw-alias-state-success-primary']), parseHex(HOST_FIXTURE.light['--dsw-alias-label-primary']), 0.8);
-  const doneRingCR = cr(doneRing, [255, 255, 255]);
-  assert.ok(doneRingCR >= 3.0, `completed badge ring contrast ${doneRingCR.toFixed(2)}:1 must satisfy non-text contrast (>= 3.0:1)`);
+    // 4. Completed glyph ring (80% success green + 20% label) against base background
+    const doneRing = mix(parseHex(tokens['--dsw-alias-state-success-primary']), parseHex(tokens['--dsw-alias-label-primary']), 0.8);
+    const doneRingCR = cr(doneRing, parseHex(tokens['--dsw-alias-bg-base']));
+    assert.ok(doneRingCR >= 3.0, `${mode} completed badge ring contrast ${doneRingCR.toFixed(2)}:1 must satisfy non-text contrast (>= 3.0:1)`);
 
-  // 5. Downstream bottleneck pill (.tkb-unlocks) & lane count pill (.tkb-lane__count) text contrast in Light & Dark
-  const lightUnlocksBg = mix(parseHex(HOST_FIXTURE.light['--dsw-alias-label-primary']), parseHex(HOST_FIXTURE.light['--dsw-alias-bg-base']), 0.06);
-  const lightUnlocksCR = cr(parseHex(HOST_FIXTURE.light['--dsw-alias-label-secondary']), lightUnlocksBg);
-  assert.ok(lightUnlocksCR >= 4.5, `light unlocks pill contrast ${lightUnlocksCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
+    // 5. Downstream bottleneck pill (.tkb-unlocks), +N dep pill (.tkb-dep-more) & lane count pill
+    const unlocksBg = mix(parseHex(tokens['--dsw-alias-label-primary']), parseHex(tokens['--dsw-alias-bg-base']), 0.06);
+    const unlocksCR = cr(parseHex(tokens['--dsw-alias-label-secondary']), unlocksBg);
+    assert.ok(unlocksCR >= 4.5, `${mode} unlocks pill contrast ${unlocksCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
 
-  const darkUnlocksBg = mix(parseHex(HOST_FIXTURE.dark['--dsw-alias-label-primary']), parseHex(HOST_FIXTURE.dark['--dsw-alias-bg-base']), 0.06);
-  const darkUnlocksCR = cr(parseHex(HOST_FIXTURE.dark['--dsw-alias-label-secondary']), darkUnlocksBg);
-  assert.ok(darkUnlocksCR >= 4.5, `dark unlocks pill contrast ${darkUnlocksCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
+    // 6. All-done score, copied button & active constellation button (58% success green + 42% label-primary)
+    const doneText = mix(parseHex(tokens['--dsw-alias-state-success-primary']), parseHex(tokens['--dsw-alias-label-primary']), 0.58);
+    const doneTextCR = cr(doneText, parseHex(tokens['--dsw-alias-bg-base']));
+    assert.ok(doneTextCR >= 4.5, `${mode} alldone score / copied button contrast ${doneTextCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
 
-  // 6. Copied / active constellation button text (58% success green + 42% label-primary) against bg-base
-  const lightCopiedText = mix(parseHex(HOST_FIXTURE.light['--dsw-alias-state-success-primary']), parseHex(HOST_FIXTURE.light['--dsw-alias-label-primary']), 0.58);
-  const lightCopiedCR = cr(lightCopiedText, parseHex(HOST_FIXTURE.light['--dsw-alias-bg-base']));
-  assert.ok(lightCopiedCR >= 4.5, `light copied button contrast ${lightCopiedCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
-
-  const darkCopiedText = mix(parseHex(HOST_FIXTURE.dark['--dsw-alias-state-success-primary']), parseHex(HOST_FIXTURE.dark['--dsw-alias-label-primary']), 0.58);
-  const darkCopiedCR = cr(darkCopiedText, parseHex(HOST_FIXTURE.dark['--dsw-alias-bg-base']));
-  assert.ok(darkCopiedCR >= 4.5, `dark copied button contrast ${darkCopiedCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
+    // 7. Pinned teammate avatar monogram (55% active blue + 45% label-primary on 18% active + layer-2)
+    const pinnedText = mix(parseHex(tokens['--dsw-alias-state-business-primary']), parseHex(tokens['--dsw-alias-label-primary']), 0.55);
+    const pinnedBg = mix(parseHex(tokens['--dsw-alias-state-business-primary']), parseHex(tokens['--dsw-alias-bg-layer-2']), 0.18);
+    const pinnedCR = cr(pinnedText, pinnedBg);
+    assert.ok(pinnedCR >= 4.5, `${mode} pinned mate contrast ${pinnedCR.toFixed(2)}:1 must satisfy WCAG AA (>= 4.5:1)`);
+  }
 });
 
 test('prototype mock tokens adhere strictly to host design-platform fixture (anti-drift)', () => {
