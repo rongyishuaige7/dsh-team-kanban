@@ -1360,6 +1360,7 @@ button { font: inherit; }
   padding: 0 5px;
   border-radius: 5px;
   pointer-events: auto;
+  cursor: pointer;
   font-family: var(--tkb-mono);
   font-size: 10px;
   font-weight: 600;
@@ -2609,6 +2610,7 @@ function createBoard(mount) {
       s.style.setProperty('--i', i);
       s.style.setProperty('--tkb-sd', landing ? `${landing + ms(i * 16)}ms` : '0ms');
       if (prop) { s.style.flexGrow = x; s._task = null; s._n = x; } else { s.style.flexGrow = ''; s._task = x; }
+      s.toggleAttribute('data-static', prop);
       s.dataset.s = kind;
     });
 
@@ -2857,39 +2859,6 @@ function createBoard(mount) {
       badge.title = t.ready ? tx('card.ready') : tx('card.blocked');
       box.append(badge);
     }
-    const showDeps = t.status === 'pending' && (!t.ready || unlocking) && t.blockedBy.length > 0;
-    if (showDeps) {
-      box.append(icon('dep', 'tkb-card__deps-arrow'));
-      t.blockedBy.forEach(id => {
-        const c = h('span', 'tkb-dep', '#' + shortId(id));
-        c._id = id;
-        const d = next.map.get(id);
-        c.toggleAttribute('data-done', !!d && d.status === 'completed');
-        c.setAttribute('data-tip', '');
-        c._tip = () => { const cur = vm && vm.map.get(id); return cur ? [`#${shortId(id)} ${cur.subject}`, statusText(cur)] : [`#${shortId(id)}`, '']; };
-        c.addEventListener('click', e => { e.stopPropagation(); jumpTo(id); });
-        box.append(c);
-      });
-    }
-    const openDown = (next.dependents.get(t.id) || []).filter(id => {
-      const dep = next.map.get(id);
-      return dep && dep.status !== 'completed';
-    });
-    if (openDown.length > 0) {
-      const u = h('span', 'tkb-unlocks');
-      if (openDown.length >= 2) u.setAttribute('data-critical', '');
-      u.append(icon('down', 'tkb-unlocks__icon'), document.createTextNode(String(openDown.length)));
-      u.setAttribute('data-tip', '');
-      u._tip = () => [tx('card.blocks'), openDown.map(id => '#' + shortId(id)).join(' · ')];
-      box.append(u);
-    }
-    if (t.status === 'in_progress' && t.ownerId && !next.isRunning(t.ownerId)) {
-      const st = h('span', 'tkb-stall', tx('card.stalled'));
-      st.dataset.kind = 'stalled';
-      st.setAttribute('data-tip', '');
-      st._tip = () => [tx('card.stalled'), tx('card.stalledSub')];
-      box.append(st);
-    }
     if (t.writeScopeWarnings && t.writeScopeWarnings.length > 0) {
       const w = h('span', 'tkb-conflict');
       w.append(icon('warn', 'tkb-conflict__icon'));
@@ -2907,6 +2876,53 @@ function createBoard(mount) {
         cards.forEach(c => c.classList.remove('is-conflict-pair'));
       });
       box.append(w);
+    }
+    if (t.status === 'in_progress' && t.ownerId && !next.isRunning(t.ownerId)) {
+      const st = h('span', 'tkb-stall', tx('card.stalled'));
+      st.dataset.kind = 'stalled';
+      st.setAttribute('data-tip', '');
+      st._tip = () => [tx('card.stalled'), tx('card.stalledSub')];
+      box.append(st);
+    }
+    const openDown = (next.dependents.get(t.id) || []).filter(id => {
+      const dep = next.map.get(id);
+      return dep && dep.status !== 'completed';
+    });
+    if (openDown.length > 0) {
+      const u = h('span', 'tkb-unlocks');
+      if (openDown.length >= 2) u.setAttribute('data-critical', '');
+      u.append(icon('down', 'tkb-unlocks__icon'), document.createTextNode(String(openDown.length)));
+      u.setAttribute('data-tip', '');
+      u._tip = () => [tx('card.blocks'), openDown.map(id => '#' + shortId(id)).join(' · ')];
+      box.append(u);
+    }
+    const showDeps = t.status === 'pending' && (!t.ready || unlocking) && t.blockedBy.length > 0;
+    if (showDeps) {
+      box.append(icon('dep', 'tkb-card__deps-arrow'));
+      const ordered = t.blockedBy.slice().sort((left, right) => {
+        const ld = next.map.get(left) && next.map.get(left).status === 'completed' ? 1 : 0;
+        const rd = next.map.get(right) && next.map.get(right).status === 'completed' ? 1 : 0;
+        return ld - rd;
+      });
+      const visible = ordered.slice(0, 2);
+      const hidden = ordered.slice(2);
+      visible.forEach(id => {
+        const c = h('span', 'tkb-dep', '#' + shortId(id));
+        c._id = id;
+        const d = next.map.get(id);
+        c.toggleAttribute('data-done', !!d && d.status === 'completed');
+        c.setAttribute('data-tip', '');
+        c._tip = () => { const cur = vm && vm.map.get(id); return cur ? [`#${shortId(id)} ${cur.subject}`, statusText(cur)] : [`#${shortId(id)}`, '']; };
+        c.addEventListener('click', e => { e.stopPropagation(); jumpTo(id); });
+        box.append(c);
+      });
+      if (hidden.length > 0) {
+        const more = h('span', 'tkb-dep-more', '+' + hidden.length);
+        more.setAttribute('data-tip', '');
+        more._tip = () => [tx('card.blockedBy'), hidden.map(id => '#' + shortId(id)).join(' · ')];
+        more.addEventListener('click', e => { e.stopPropagation(); toggle(t.id); });
+        box.append(more);
+      }
     }
   }
   function refRow(kind, label, ids, next) {

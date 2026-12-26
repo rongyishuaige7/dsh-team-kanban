@@ -459,6 +459,40 @@ test('participantNames counts actual task owners instead of unrelated subagentCa
   assert.ok(md.includes('Bob') && !md.includes('Explorer 1'));
 });
 
+test('unchanged fallback catalog pull does not out-rank a newer live projection', () => {
+  const { storeFallbackCatalog, readFallbackCatalog, newestCatalog } = loadClient();
+  const initial = [{ id: 'S-b', label: 'Bob' }];
+  storeFallbackCatalog('S-cat', initial);
+
+  // Live projection delivers a brand-new teammate after the initial pull.
+  const live = [{ id: 'S-b', label: 'Bob' }, { id: 'S-c', label: 'Cara' }];
+  assert.equal(newestCatalog(undefined, live, readFallbackCatalog('S-cat')), live);
+
+  // A lagging in-flight pull returns the old single-teammate list: must NOT restamp over `live`.
+  storeFallbackCatalog('S-cat', [{ id: 'S-b', label: 'Bob' }]);
+  assert.equal(newestCatalog(undefined, live, readFallbackCatalog('S-cat')), live);
+
+  // Once a later pull brings a genuine change, it wins cleanly.
+  const newerPull = [{ id: 'S-b', label: 'Bob' }, { id: 'S-c', label: 'Cara' }, { id: 'S-d', label: 'Dan' }];
+  storeFallbackCatalog('S-cat', newerPull);
+  assert.equal(newestCatalog(undefined, live, readFallbackCatalog('S-cat')), newerPull);
+});
+
+test('syncSessionClock and nextClockDelay handle epoch-0 timestamps with explicit null sentinels', () => {
+  const { normalizeTeam, buildModel, syncSessionClock, nextClockDelay } = loadClient();
+  const team = normalizeTeam(rcTeam(), 'S-lead');
+  const idleModel = buildModel(team, [{ id: 'S-b', label: 'Bob' }], new Map([['S-b', { running: false }]]), {}, 'S-lead');
+  const clock = syncSessionClock('S-epoch0', idleModel, 0);
+  const rec = clock.get('task-2');
+  assert.equal(rec.startedAt, 0);
+  assert.equal(rec.idleSince, 0);
+  assert.equal(clock.get('task-1').startedAt, null);
+  assert.equal(clock.get('task-1').idleSince, null);
+  const delay = nextClockDelay(idleModel, clock, 1500);
+  assert.ok(delay >= 2500 && delay <= 2600, `expected ~2.5s remaining from epoch 0, got ${delay}`);
+  assert.equal(nextClockDelay(idleModel, clock, 5000), Infinity);
+});
+
 
 
 

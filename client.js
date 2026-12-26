@@ -771,7 +771,8 @@ window.__ModuleLoader__.load({
     const FALLBACK_LIMIT = 32;
     const fallbackTeams = new Map();
     const fallbackCatalogs = new Map();
-    const fallbackListeners = new Set();
+    const fallbackTeamListeners = new Set();
+    const fallbackCatalogListeners = new Set();
     /* Sessions whose host answered a pull without any `agentTeam` value: the
        Team feature is not installed there, so discovery stops. */
     const unsupportedSessions = new Set();
@@ -792,8 +793,12 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function notifyFallback(sessionId, changed) {
-      fallbackListeners.forEach((listener) => listener(sessionId, changed));
+    function notifyFallbackTeam(sessionId, changed) {
+      fallbackTeamListeners.forEach((listener) => listener(sessionId, changed));
+    }
+
+    function notifyFallbackCatalog(sessionId, changed) {
+      fallbackCatalogListeners.forEach((listener) => listener(sessionId, changed));
     }
 
     function readFallbackTeam(sessionId) {
@@ -815,7 +820,7 @@ window.__ModuleLoader__.load({
       restamp(kept);
       setBounded(fallbackTeams, sessionId, { value: kept, signature });
       unsupportedSessions.delete(sessionId);
-      notifyFallback(sessionId, changed);
+      notifyFallbackTeam(sessionId, changed);
     }
 
     function storeFallbackCatalog(sessionId, value) {
@@ -823,10 +828,15 @@ window.__ModuleLoader__.load({
       const signature = catalogSignature(value);
       const current = fallbackCatalogs.get(sessionId);
       const changed = !current || current.signature !== signature;
-      const kept = changed ? value : current.value;
-      restamp(kept);
-      setBounded(fallbackCatalogs, sessionId, { value: kept, signature });
-      notifyFallback(sessionId, changed);
+      if (!changed) {
+        /* Preserve the existing observe stamp so a lagging in-flight pull
+           returning the old catalog cannot out-rank a newer live projection. */
+        setBounded(fallbackCatalogs, sessionId, current);
+        return;
+      }
+      restamp(value);
+      setBounded(fallbackCatalogs, sessionId, { value, signature });
+      notifyFallbackCatalog(sessionId, true);
     }
 
     function markUnsupported(sessionId) {
@@ -834,7 +844,7 @@ window.__ModuleLoader__.load({
       addBounded(unsupportedSessions, sessionId);
       console.warn('[team-kanban] this Host serves no agentTeam projection for', sessionId, '- stopping discovery for it');
       diag({ phase: 'unsupported', sessionId });
-      notifyFallback(sessionId, true);
+      notifyFallbackTeam(sessionId, true);
     }
 
     const PULL_FAST_MS = 2500;
@@ -879,9 +889,9 @@ window.__ModuleLoader__.load({
           /* A re-confirmed pull only matters when another road is shadowing it. */
           if (changed || selected.current !== readFallbackTeam(id)) bump((count) => count + 1);
         };
-        fallbackListeners.add(listener);
+        fallbackTeamListeners.add(listener);
         return () => {
-          fallbackListeners.delete(listener);
+          fallbackTeamListeners.delete(listener);
         };
       }, [sessionId]);
       const raw = newestTeam(projected, listed, readFallbackTeam(sessionId));
@@ -906,9 +916,9 @@ window.__ModuleLoader__.load({
           if (id !== sessionId) return;
           if (changed || selected.current !== readFallbackCatalog(id)) bump((count) => count + 1);
         };
-        fallbackListeners.add(listener);
+        fallbackCatalogListeners.add(listener);
         return () => {
-          fallbackListeners.delete(listener);
+          fallbackCatalogListeners.delete(listener);
         };
       }, [sessionId]);
       const chosen = newestCatalog(listed, projected, readFallbackCatalog(sessionId));
@@ -1132,22 +1142,22 @@ window.__ModuleLoader__.load({
         let rec = clock.get(task.id);
         if (!rec) {
           rec = {
-            startedAt: task.status === 'in_progress' ? now : 0,
-            idleSince: task.status === 'in_progress' && !running ? now : 0,
+            startedAt: task.status === 'in_progress' ? now : null,
+            idleSince: task.status === 'in_progress' && !running ? now : null,
           };
           clock.set(task.id, rec);
           return;
         }
         if (task.status === 'in_progress') {
-          if (!rec.startedAt) rec.startedAt = now;
+          if (rec.startedAt === null) rec.startedAt = now;
           if (!running) {
-            if (!rec.idleSince) rec.idleSince = now;
+            if (rec.idleSince === null) rec.idleSince = now;
           } else {
-            rec.idleSince = 0;
+            rec.idleSince = null;
           }
         } else {
-          rec.startedAt = 0;
-          rec.idleSince = 0;
+          rec.startedAt = null;
+          rec.idleSince = null;
         }
       });
       Array.from(clock.keys()).forEach((id) => {
@@ -1169,13 +1179,13 @@ window.__ModuleLoader__.load({
           return;
         }
         if (task.ownerId && !running && (!mate || mate.phase !== 'provisioning')) {
-          const idleMs = rec.idleSince ? Math.max(0, now - rec.idleSince) : 0;
+          const idleMs = rec.idleSince !== null ? Math.max(0, now - rec.idleSince) : 0;
           if (idleMs < STALL_IDLE_MS) {
             soonest = Math.min(soonest, Math.max(50, STALL_IDLE_MS - idleMs + 40));
           }
           return;
         }
-        if (running && rec.startedAt) {
+        if (running && rec.startedAt !== null) {
           const elapsedMs = Math.max(0, now - rec.startedAt);
           if (elapsedMs < LONG_RUN_MS) {
             soonest = Math.min(soonest, Math.max(100, LONG_RUN_MS - elapsedMs + 100));
@@ -1421,6 +1431,9 @@ window.__ModuleLoader__.load({
       const committedLayoutKey = useRef(null);
       const firstRects = useRef(null);
       const activeFlightsRef = useRef([]);
+      const flightEndMsRef = useRef(0);
+      const pendingRelayEdgesRef = useRef(new Map());
+      const pendingUnlockIdsRef = useRef(new Set());
       const replayTimersRef = useRef([]);
       const latestModelRef = useRef(null);
       const prevSessionIdRef = useRef(sessionId);
@@ -1436,9 +1449,14 @@ window.__ModuleLoader__.load({
 
       if (prevSessionIdRef.current !== sessionId) {
         prevSessionIdRef.current = sessionId;
+        sessionGenRef.current += 1;
+        teamBusyRef.current = false;
         previousTasks.current = null;
         committedLayoutKey.current = null;
         firstRects.current = null;
+        flightEndMsRef.current = 0;
+        pendingRelayEdgesRef.current.clear();
+        pendingUnlockIdsRef.current.clear();
       }
 
       const model = useMemo(
@@ -1505,17 +1523,18 @@ window.__ModuleLoader__.load({
 
       const confirmDisarm = useCallback(() => {
         if (teamBusyRef.current) return;
+        const reqSessionId = sessionId;
         const gen = sessionGenRef.current;
         teamBusyRef.current = true;
         setTeamBusy(true);
         setTeamError(null);
-        disableTeam(sessionId).then(() => {
-          if (sessionGenRef.current !== gen) return;
+        disableTeam(reqSessionId).then(() => {
+          if (sessionGenRef.current !== gen || prevSessionIdRef.current !== reqSessionId) return;
           teamBusyRef.current = false;
           setTeamBusy(false);
           setTeamMenu(false);
         }, (error) => {
-          if (sessionGenRef.current !== gen) return;
+          if (sessionGenRef.current !== gen || prevSessionIdRef.current !== reqSessionId) return;
           teamBusyRef.current = false;
           setTeamBusy(false);
           const isUnavailable = error && error.code === 'NO_TEAM_CONTROL';
@@ -1627,6 +1646,7 @@ window.__ModuleLoader__.load({
           try { fn(); } catch (error) {}
         });
         activeFlightsRef.current = [];
+        flightEndMsRef.current = 0;
         if (flightsRef.current && typeof flightsRef.current.replaceChildren === 'function') {
           flightsRef.current.replaceChildren();
         }
@@ -1688,6 +1708,7 @@ window.__ModuleLoader__.load({
             if (prev && prev.status !== next.status) crossCount += 1;
           });
           let staggerIndex = 0;
+          let maxFlightMs = 0;
           nextRects.forEach((next, id) => {
             const prev = prevRects.get(id);
             if (!prev) return;
@@ -1717,6 +1738,7 @@ window.__ModuleLoader__.load({
               const tilt = dx < 0 ? 1.25 : -1.25;
               const delay = Math.min(staggerIndex * 30, 180);
               staggerIndex += 1;
+              maxFlightMs = Math.max(maxFlightMs, 430 + delay);
               const anim = ghost.animate([
                 { transform: 'translate(' + dx + 'px, ' + dy + 'px) scale(0.985)' },
                 { transform: 'translate(' + (dx * 0.48) + 'px, ' + (dy * 0.48 - lift) + 'px) scale(1.028) rotate(' + tilt + 'deg)', offset: 0.45 },
@@ -1749,6 +1771,7 @@ window.__ModuleLoader__.load({
               ], { duration: 340, easing: 'cubic-bezier(.2, .8, .2, 1)' });
             }
           });
+          flightEndMsRef.current = maxFlightMs;
         }
         return undefined;
       }, [layoutKey, cleanupFlights, snapshotRects]);
@@ -1765,11 +1788,15 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         const timers = uiTimers.current;
+        const pendingRelays = pendingRelayEdgesRef.current;
+        const pendingUnlocks = pendingUnlockIdsRef.current;
         return () => {
           sessionGenRef.current += 1;
           teamBusyRef.current = false;
           cleanupFlights();
           clearReplayTimers();
+          pendingRelays.clear();
+          pendingUnlocks.clear();
           clearTimeout(tipTimer.current);
           clearTimeout(lineageTimer.current);
           Object.keys(timers).forEach((key) => clearTimeout(timers[key]));
@@ -1795,9 +1822,10 @@ window.__ModuleLoader__.load({
 
       const handleCopy = useCallback((key, text) => {
         if (!text) return;
+        const reqSessionId = sessionId;
         const gen = sessionGenRef.current;
         copyToClipboard(text).then((ok) => {
-          if (sessionGenRef.current !== gen) return;
+          if (sessionGenRef.current !== gen || prevSessionIdRef.current !== reqSessionId) return;
           clearTimeout(uiTimers.current.copy);
           setCopiedState({ key, ok });
           let msg = ok ? t('card.copied') : t('card.copyFailed');
@@ -1806,7 +1834,7 @@ window.__ModuleLoader__.load({
           setAnnouncement(msg);
           uiTimers.current.copy = setTimeout(() => setCopiedState(null), 1800);
         });
-      }, [t]);
+      }, [sessionId, t]);
 
       useEffect(() => {
         const tab = tabInfo && tabInfo.tab;
@@ -1914,7 +1942,7 @@ window.__ModuleLoader__.load({
         return out.length ? out : EMPTY;
       }, []);
 
-      const runCatchupVisuals = useCallback((diff) => {
+      const runCatchupVisuals = useCallback((diff, opts) => {
         const curModel = latestModelRef.current;
         if (!curModel || diff.totalChanges === 0) return;
         const chunks = [];
@@ -1930,7 +1958,7 @@ window.__ModuleLoader__.load({
         clearTimeout(uiTimers.current.catchup);
         uiTimers.current.catchup = setTimeout(() => setCatchupInfo(null), 3600);
 
-        if (reducedMotion()) return;
+        if ((opts && opts.bannerOnly) || reducedMotion()) return;
         if (diff.unlockedIds.length) {
           setUnlockedIds(new Set(diff.unlockedIds));
           clearTimeout(uiTimers.current.unlock);
@@ -1977,11 +2005,12 @@ window.__ModuleLoader__.load({
       runCatchupRef.current = runCatchupVisuals;
 
       useEffect(() => {
-        sessionGenRef.current += 1;
         teamBusyRef.current = false;
         setTeamBusy(false);
         clearTimeout(lineageTimer.current);
         lineageTimer.current = 0;
+        pendingRelayEdgesRef.current.clear();
+        pendingUnlockIdsRef.current.clear();
         const timers = uiTimers.current;
         Object.keys(timers).forEach((key) => {
           clearTimeout(timers[key]);
@@ -2042,14 +2071,33 @@ window.__ModuleLoader__.load({
             }
             /* On hosts without live projection frames, returning from away can
                precede the next pull. Keep the away snapshot for a short grace
-               window and ask the watcher to pull immediately. */
+               window and ask the watcher for one immediate pull. */
             saved.hiddenAt = null;
             saved.pendingSince = now;
-            requestSettle(sessionId);
+            requestPullOnce(sessionId);
             return;
           }
           putVisibleSnapshot(freshTasks, null);
         };
+
+        const onPullSettled = (id, rawTeam) => {
+          if (id !== sessionId) return;
+          const cur = awaySnapshots.get(sessionId);
+          if (!cur || cur.pendingSince === null) return;
+          const pulled = normalizeTeam(rawTeam, sessionId);
+          if (!pulled || pulled.enabled !== true) {
+            cur.pendingSince = null;
+            return;
+          }
+          const diff = diffCatchup(cur.snapshot, pulled.tasks);
+          if (diff.totalChanges === 0) {
+            /* The Host confirmed no away progress: close the grace window
+               immediately so subsequent live task changes are not mislabeled. */
+            cur.pendingSince = null;
+            cur.snapshot = snapshotTaskStates(pulled.tasks);
+          }
+        };
+        pullSettledListeners.add(onPullSettled);
 
         const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
         const saved = awaySnapshots.get(sessionId);
@@ -2065,7 +2113,10 @@ window.__ModuleLoader__.load({
         }
 
         if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
-          return stampHidden;
+          return () => {
+            pullSettledListeners.delete(onPullSettled);
+            stampHidden();
+          };
         }
         const onVis = () => {
           if (document.visibilityState === 'hidden') {
@@ -2080,6 +2131,7 @@ window.__ModuleLoader__.load({
         };
         document.addEventListener('visibilitychange', onVis);
         return () => {
+          pullSettledListeners.delete(onPullSettled);
           document.removeEventListener('visibilitychange', onVis);
           stampHidden();
         };
@@ -2096,7 +2148,10 @@ window.__ModuleLoader__.load({
             if (diff.totalChanges > 0) {
               cur.pendingSince = null;
               cur.snapshot = snapshotTaskStates(model.tasks);
-              runCatchupRef.current(diff);
+              /* Delayed pull landed on a visible board: FLIP and `previousTasks`
+                 already drive card landing, causal wires and unlock pulses, so
+                 only show the catch-up banner to avoid colliding animations. */
+              runCatchupRef.current(diff, { bannerOnly: true });
             }
             return;
           }
@@ -2177,34 +2232,59 @@ window.__ModuleLoader__.load({
             if (!current.has(id)) parts.push(t('a11y.deleted', { id: '#' + shortId(id) }));
           });
           if (parts.length) setAnnouncement(parts.join(t('a11y.listSeparator')));
-          if (justUnlocked.length && !reducedMotion()) {
-            setUnlockedIds(new Set(justUnlocked));
-            clearTimeout(uiTimers.current.unlock);
-            uiTimers.current.unlock = setTimeout(() => setUnlockedIds(null), 680);
-          }
-          if (justCompleted.length && !reducedMotion()) {
-            const edges = [];
+          if (!reducedMotion()) {
+            const flightMs = flightEndMsRef.current;
+            flightEndMsRef.current = 0;
+            const relayEdges = [];
             justCompleted.forEach((cid) => {
               (model.dependents.get(cid) || EMPTY).forEach((did) => {
-                edges.push({ key: 'relay:' + cid + ':' + did, from: cid, to: did, kind: 'relay' });
+                relayEdges.push({ key: 'relay:' + cid + ':' + did, from: cid, to: did, kind: 'relay' });
               });
             });
-            if (edges.length) {
+            const fireUnlock = (ids) => {
+              if (!ids.length) return;
+              setUnlockedIds(new Set(ids));
+              clearTimeout(uiTimers.current.unlock);
+              uiTimers.current.unlock = setTimeout(() => setUnlockedIds(null), 680);
+            };
+            if (relayEdges.length) {
+              relayEdges.forEach((edge) => pendingRelayEdgesRef.current.set(edge.key, edge));
+              justUnlocked.forEach((id) => pendingUnlockIdsRef.current.add(id));
               const fireRelay = () => {
-                const nextRelays = computeBezierWires(rootRef.current, edges);
+                const batch = Array.from(pendingRelayEdgesRef.current.values());
+                pendingRelayEdgesRef.current.clear();
+                const unlockBatch = Array.from(pendingUnlockIdsRef.current);
+                pendingUnlockIdsRef.current.clear();
+                const nextRelays = batch.length ? computeBezierWires(rootRef.current, batch) : EMPTY;
                 if (nextRelays.length) {
                   setRelayWires(nextRelays);
                   clearTimeout(uiTimers.current.relay);
                   uiTimers.current.relay = setTimeout(() => setRelayWires(EMPTY), 920);
                 }
+                if (unlockBatch.length) {
+                  clearTimeout(uiTimers.current.unlockDelay);
+                  if (nextRelays.length) {
+                    /* Pulse downstream cards just as the causal wire arrives. */
+                    uiTimers.current.unlockDelay = setTimeout(() => fireUnlock(unlockBatch), 120);
+                  } else {
+                    fireUnlock(unlockBatch);
+                  }
+                }
               };
               clearTimeout(uiTimers.current.relayDelay);
-              /* Wait for the cross-lane FLIP flight to land (and any all-done
-                 debrief strip transition to settle) before shooting the wire. */
-              if (activeFlightsRef.current.length > 0) {
-                uiTimers.current.relayDelay = setTimeout(fireRelay, 440);
+              /* Wait for the longest cross-lane FLIP flight (including stagger)
+                 to land before shooting the causal wire and downstream pulse. */
+              if (flightMs > 0) {
+                uiTimers.current.relayDelay = setTimeout(fireRelay, flightMs + 20);
               } else {
                 fireRelay();
+              }
+            } else if (justUnlocked.length) {
+              if (pendingRelayEdgesRef.current.size > 0) {
+                justUnlocked.forEach((id) => pendingUnlockIdsRef.current.add(id));
+              } else {
+                clearTimeout(uiTimers.current.unlockDelay);
+                fireUnlock(justUnlocked);
               }
             }
           }
@@ -2427,6 +2507,11 @@ window.__ModuleLoader__.load({
       const handleScroll = useCallback(() => {
         hideTip();
         clearTimeout(lineageTimer.current);
+        clearTimeout(uiTimers.current.relayDelay);
+        clearTimeout(uiTimers.current.relay);
+        clearTimeout(uiTimers.current.unlockDelay);
+        pendingRelayEdgesRef.current.clear();
+        pendingUnlockIdsRef.current.clear();
         clearReplayTimers();
         setCritStage(-1);
         setLineageId(null);
@@ -2583,8 +2668,8 @@ window.__ModuleLoader__.load({
         const running = task.ownerId ? model.isRunning(task.ownerId) : false;
         const mateInfo = task.ownerId ? model.mateById.get(task.ownerId) : undefined;
         const rec = taskClock ? taskClock.get(task.id) : undefined;
-        const idleMs = rec && rec.idleSince ? Math.max(0, nowMs - rec.idleSince) : 0;
-        const elapsedMs = rec && rec.startedAt ? Math.max(0, nowMs - rec.startedAt) : 0;
+        const idleMs = rec && rec.idleSince !== null ? Math.max(0, nowMs - rec.idleSince) : 0;
+        const elapsedMs = rec && rec.startedAt !== null ? Math.max(0, nowMs - rec.startedAt) : 0;
         const stall = detectStall(task, running, mateInfo, idleMs, elapsedMs);
         const expanded = expandedId === task.id;
         const status = statusText(task, t, owner);
@@ -2690,10 +2775,31 @@ window.__ModuleLoader__.load({
         h('button', {
           type: 'button',
           className: 'tkb-card__hit',
-          title: expanded ? undefined : task.subject,
           'aria-expanded': expanded,
           'aria-label': t('a11y.task', { id: '#' + shortId(task.id), subject: task.subject, status }),
-          onClick: () => toggleTask(task.id),
+          onPointerEnter: (event) => {
+            const btn = event.currentTarget;
+            if (!btn || typeof btn.setAttribute !== 'function') return;
+            const card = btn.parentElement;
+            const titleEl = card && typeof card.querySelector === 'function'
+              ? card.querySelector('.tkb-card__title')
+              : null;
+            const truncated = !expanded && !!titleEl
+              && typeof titleEl.scrollHeight === 'number'
+              && typeof titleEl.clientHeight === 'number'
+              && titleEl.scrollHeight > titleEl.clientHeight + 1;
+            if (truncated) btn.setAttribute('title', task.subject);
+            else if (typeof btn.removeAttribute === 'function') btn.removeAttribute('title');
+          },
+          onPointerLeave: (event) => {
+            const btn = event.currentTarget;
+            if (btn && typeof btn.removeAttribute === 'function') btn.removeAttribute('title');
+          },
+          onClick: (event) => {
+            const btn = event.currentTarget;
+            if (btn && typeof btn.removeAttribute === 'function') btn.removeAttribute('title');
+            toggleTask(task.id);
+          },
         }),
         h('span', { className: 'tkb-card__rail', 'aria-hidden': 'true' }),
         h('span', { className: 'tkb-card__glyph', 'aria-hidden': 'true' },
@@ -2826,7 +2932,7 @@ window.__ModuleLoader__.load({
             }, '+' + hiddenBlockers.length)
             : null),
         h('span', { className: 'tkb-card__owner' }, ownerChildren),
-        h('div', { className: 'tkb-card__title', title: task.subject }, task.subject),
+        h('div', { className: 'tkb-card__title' }, task.subject),
         firstLine(task.description)
           ? h('div', { className: 'tkb-card__preview' }, firstLine(task.description))
           : null,
@@ -3270,11 +3376,33 @@ window.__ModuleLoader__.load({
        out-of-band (e.g. after a disable request), so watchers can pull the
        fresh projection immediately without waiting for a turn. */
     const settleListeners = new Set();
+    const pullOnceListeners = new Set();
+    const pullSettledListeners = new Set();
 
     function requestSettle(sessionId) {
       settleListeners.forEach((listener) => {
         try {
           listener(sessionId);
+        } catch (error) {
+          /* Listeners must never fail callers. */
+        }
+      });
+    }
+
+    function requestPullOnce(sessionId) {
+      pullOnceListeners.forEach((listener) => {
+        try {
+          listener(sessionId);
+        } catch (error) {
+          /* Listeners must never fail callers. */
+        }
+      });
+    }
+
+    function notifyPullSettled(sessionId, rawTeam) {
+      pullSettledListeners.forEach((listener) => {
+        try {
+          listener(sessionId, rawTeam);
         } catch (error) {
           /* Listeners must never fail callers. */
         }
@@ -3372,9 +3500,11 @@ window.__ModuleLoader__.load({
         (id) => sessionRunning(statuses, summaries, id),
         [statuses, summaries],
       );
+      const hasOpenTasks = !!team && team.tasks.some((task) => task.status !== 'completed');
       const teamRunning = !!team && (
         (team.members || EMPTY).some((member) => member.role !== 'lead' && isRunning(member.id))
-        || (!team.members && (Array.isArray(catalog) ? catalog : EMPTY).some((entry) => entry && entry.id && isRunning(entry.id)))
+        || (!team.members && hasOpenTasks
+          && (Array.isArray(catalog) ? catalog : EMPTY).some((entry) => entry && entry.id && isRunning(entry.id)))
         || team.tasks.some((task) => task.status === 'in_progress' && task.ownerId
           && task.ownerId !== team.leadId && isRunning(task.ownerId)));
       const unsupported = unsupportedSessions.has(sessionId);
@@ -3385,9 +3515,15 @@ window.__ModuleLoader__.load({
       });
 
       /* Keep the per-session task clock warm even while the user is looking at
-         another sidebar tab, so switching back shows true elapsed/stall time. */
+         another sidebar tab, so switching back shows true elapsed/stall time;
+         clear it when the Team is disabled or emptied so a later re-enable
+         does not inherit stale elapsed/idle timestamps. */
       useEffect(() => {
-        if (child || !team || team.enabled !== true) return;
+        if (child || team === undefined) return;
+        if (team.enabled !== true || team.tasks.length === 0) {
+          sessionTaskClocks.delete(sessionId);
+          return;
+        }
         syncSessionClock(sessionId, team.tasks, isRunning, Date.now());
       }, [child, sessionId, team, isRunning]);
 
@@ -3410,12 +3546,14 @@ window.__ModuleLoader__.load({
 
         let live = true;
         let busy = false;
+        let queuedPull = false;
         let failures = 0;
         let reported = false;
         let timer = 0;
         const extraTimers = [];
         const stop = () => {
           live = false;
+          queuedPull = false;
           clearTimeout(timer);
           clearInterval(timer);
           extraTimers.forEach(clearTimeout);
@@ -3445,6 +3583,12 @@ window.__ModuleLoader__.load({
             } else if (!('agentTeam' in values)) {
               markUnsupported(sessionId);
             }
+            if (queuedPull) {
+              queuedPull = false;
+              pull();
+              return;
+            }
+            notifyPullSettled(sessionId, values.agentTeam && typeof values.agentTeam === 'object' ? values.agentTeam : null);
             return;
           }
           /* A host that rejects the read stays rejected until the Session
@@ -3456,7 +3600,14 @@ window.__ModuleLoader__.load({
             console.warn('[team-kanban] could not pull projections for', sessionId, '-', message);
             diag({ phase: 'pull-failed', sessionId, error: message });
           }
-          if (failures >= 3) stop();
+          if (failures >= 3) {
+            stop();
+            return;
+          }
+          if (queuedPull) {
+            queuedPull = false;
+            pull();
+          }
         };
 
         const runProbes = () => {
@@ -3474,7 +3625,18 @@ window.__ModuleLoader__.load({
         const onSettle = (id) => {
           if (id === sessionId) runProbes();
         };
+        const onPullOnce = (id) => {
+          if (id !== sessionId) return;
+          failures = 0;
+          live = true;
+          if (busy) {
+            queuedPull = true;
+            return;
+          }
+          pull();
+        };
         settleListeners.add(onSettle);
+        pullOnceListeners.add(onPullOnce);
 
         if (settle) {
           /* 0 s catches a projection that landed while the view was closed,
@@ -3483,6 +3645,7 @@ window.__ModuleLoader__.load({
           runProbes();
           return () => {
             settleListeners.delete(onSettle);
+            pullOnceListeners.delete(onPullOnce);
             stop();
           };
         }
@@ -3498,6 +3661,7 @@ window.__ModuleLoader__.load({
           }, PULL_IDLE_MS);
           return () => {
             settleListeners.delete(onSettle);
+            pullOnceListeners.delete(onPullOnce);
             stop();
           };
         }
@@ -3506,6 +3670,7 @@ window.__ModuleLoader__.load({
         timer = setInterval(pull, plan === 'fast' ? PULL_FAST_MS : PULL_SLOW_MS);
         return () => {
           settleListeners.delete(onSettle);
+          pullOnceListeners.delete(onPullOnce);
           stop();
         };
       }, [ctx, sessionId, child, plan, runningNow, unsupported]);
@@ -4816,6 +4981,7 @@ window.__ModuleLoader__.load({
   padding: 0 5px;
   border-radius: 5px;
   pointer-events: auto;
+  cursor: pointer;
   font-family: var(--tkb-mono);
   font-size: 10px;
   font-weight: 600;
@@ -5441,9 +5607,12 @@ window.__ModuleLoader__.load({
         awaySnapshots.clear();
         fallbackTeams.clear();
         fallbackCatalogs.clear();
-        fallbackListeners.clear();
+        fallbackTeamListeners.clear();
+        fallbackCatalogListeners.clear();
         unsupportedSessions.clear();
         settleListeners.clear();
+        pullOnceListeners.clear();
+        pullSettledListeners.clear();
         try {
           const openTabs = ctx.sidebarRight.openTabs && ctx.sidebarRight.openTabs.getSnapshot
             ? ctx.sidebarRight.openTabs.getSnapshot()
@@ -5576,6 +5745,7 @@ window.__ModuleLoader__.load({
         teamSignature,
         compareTeams,
         newestTeam,
+        newestCatalog,
         storeFallbackTeam,
         readFallbackTeam,
         storeFallbackCatalog,
@@ -5589,6 +5759,7 @@ window.__ModuleLoader__.load({
         ownerDisplay,
         syncSessionClock,
         nextClockDelay,
+        sessionTaskClocks,
         detectStall,
         diffCatchup,
         computeCriticalPath,
@@ -5598,6 +5769,7 @@ window.__ModuleLoader__.load({
         buildDebriefMarkdown,
         disableTeam,
         requestSettle,
+        requestPullOnce,
         FALLBACK_LIMIT,
       }),
     });

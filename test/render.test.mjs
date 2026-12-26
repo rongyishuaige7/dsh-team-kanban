@@ -721,18 +721,37 @@ test('selection outside the card does not block expanding; selection inside the 
   try {
     let tree = react.render(slots['sidebar.right.pane.tab'](props), hostFor);
     let card2 = findCard(tree, 'task-2');
-    assert.equal(findByClass(card2, 'tkb-card__hit').props.title, 'Beta', 'collapsed hit carries full title tooltip');
+    const hit2 = findByClass(card2, 'tkb-card__hit');
+    assert.equal(hit2.props.title, undefined, 'collapsed hit does not mount unconditional native title');
+
+    // Dynamic overflow check: only truncated collapsed titles attach a native title,
+    // and leaving or clicking immediately clears it.
+    let titleAttr = null;
+    const makeHitEvent = (scrollHeight, clientHeight) => ({
+      currentTarget: {
+        parentElement: { querySelector: () => ({ scrollHeight, clientHeight }) },
+        setAttribute: (k, v) => { if (k === 'title') titleAttr = v; },
+        removeAttribute: (k) => { if (k === 'title') titleAttr = null; },
+      },
+    });
+    hit2.props.onPointerEnter(makeHitEvent(36, 36));
+    assert.equal(titleAttr, null, 'non-truncated title stays tooltip-free during lineage hover');
+    hit2.props.onPointerEnter(makeHitEvent(64, 36));
+    assert.equal(titleAttr, 'Beta', 'truncated collapsed title exposes full subject on hover');
+    hit2.props.onPointerLeave(makeHitEvent(64, 36));
+    assert.equal(titleAttr, null, 'leaving hit clears dynamic title');
 
     // Selection in chat pane (outside card) must not block expanding via hit or status badge.
     findByClass(card2, 'tkb-conflict').props.onClick();
     tree = react.render(slots['sidebar.right.pane.tab'](props), hostFor);
     card2 = findCard(tree, 'task-2');
     assert.equal(card2.props['data-expanded'], '', 'clicking status badge expands card despite external selection');
-    assert.equal(findByClass(card2, 'tkb-card__hit').props.title, undefined, 'expanded hit clears redundant title');
+    findByClass(card2, 'tkb-card__hit').props.onPointerEnter(makeHitEvent(64, 36));
+    assert.equal(titleAttr, null, 'expanded card never sets native title');
 
     // Selection inside the card itself prevents accidental collapse.
     activeAnchor = insideNode;
-    findByClass(card2, 'tkb-card__hit').props.onClick();
+    findByClass(card2, 'tkb-card__hit').props.onClick({ currentTarget: {} });
     tree = react.render(slots['sidebar.right.pane.tab'](props), hostFor);
     assert.equal(findCard(tree, 'task-2').props['data-expanded'], '', 'selection inside card still prevents collapse');
   } finally {
@@ -884,6 +903,316 @@ test('returning from away triggers catch-up once the delayed pull lands within t
       tree = render();
       const catchup = findByClass(tree, 'tkb-catchup');
       assert.equal(catchup.props['data-open'], '', 'delayed pull within grace window triggers catch-up pill');
+    } finally {
+      react.unmount();
+    }
+  });
+});
+
+test('away return issues one pull and closes grace window immediately when unchanged', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const document = fakeDocument({ visibilityState: 'visible' });
+  await withDocument(document, async () => {
+    let pulls = 0;
+    let remoteTeam = rcTeam;
+    const react = statefulReact();
+    const { slots } = boot(() => {
+      pulls += 1;
+      return { agentTeam: remoteTeam };
+    }, { react });
+    const Combined = ({ teamValue }) => {
+      const props = {
+        ...sessionProps(teamValue, { running: false }),
+        useSessionStatus: (select) => select(new Map()),
+      };
+      return react.React.createElement(
+        'div',
+        null,
+        react.React.createElement(slots['conversation.session.header.actions'], props),
+        react.React.createElement(slots['sidebar.right.pane.tab'], props),
+      );
+    };
+    try {
+      let team = rcTeam;
+      const draw = () => react.render(react.React.createElement(Combined, { teamValue: team }));
+      draw();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Leave for 5s (under slow 10s cadence, no interval pull fires while away).
+      document.visibilityState = 'hidden';
+      document.listeners.filter((l) => l.type === 'visibilitychange').forEach((l) => l.listener());
+      t.mock.timers.tick(5000);
+      await Promise.resolve();
+      const beforeReturnPulls = pulls;
+
+      // Return with NO remote changes: fires exactly 1 catch-up pull, not 3 probes.
+      document.visibilityState = 'visible';
+      document.listeners.filter((l) => l.type === 'visibilitychange').forEach((l) => l.listener());
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(pulls - beforeReturnPulls, 1, 'away return fires exactly one pull instead of 3 probes');
+
+      // Advance 2s (< 3.5s grace window): no 1.2s follow-up probe fires, and a LIVE task
+      // transition is NOT mislabeled as away progress because the pull closed the window.
+      t.mock.timers.tick(2000);
+      await Promise.resolve();
+      assert.equal(pulls - beforeReturnPulls, 1, 'no 1.2s follow-up probe fired on return');
+      team = {
+        ...rcTeam,
+        tasks: rcTeam.tasks.map((task) => (task.id === 'task-2' ? { ...task, status: 'completed', revision: 4 } : task)),
+      };
+      let tree = draw();
+      tree = draw();
+      assert.equal(findByClass(tree, 'tkb-catchup').props['data-open'], undefined, 'live update after confirmed no-change pull is not mislabeled as away progress');
+    } finally {
+      react.unmount();
+    }
+  });
+});
+
+test('causal relay waits for staggered FLIP, merges concurrent completions, sequences unlock, and cancels on scroll', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const twoChain = {
+    enabled: true,
+    tasks: [
+      { id: 'task-1', revision: 1, subject: 'A', description: '', status: 'in_progress', blockedBy: [], writeScopes: [], ownerId: 'S-b', ownerName: 'Bob', ready: true, writeScopeWarnings: [] },
+      { id: 'task-2', revision: 1, subject: 'B', description: '', status: 'in_progress', blockedBy: [], writeScopes: [], ownerId: 'S-b', ownerName: 'Bob', ready: true, writeScopeWarnings: [] },
+      { id: 'task-3', revision: 1, subject: 'C', description: '', status: 'pending', blockedBy: ['task-1'], writeScopes: [], ready: false, writeScopeWarnings: [] },
+      { id: 'task-4', revision: 1, subject: 'D', description: '', status: 'pending', blockedBy: ['task-2'], writeScopes: [], ready: false, writeScopeWarnings: [] },
+    ],
+  };
+
+  let statusById = { 'task-1': 'in_progress', 'task-2': 'in_progress', 'task-3': 'pending', 'task-4': 'pending' };
+  let commitStatusById = null;
+  const laneBody = { getBoundingClientRect: () => ({ left: 0, top: 80, right: 680, bottom: 580, width: 680, height: 500 }) };
+  const makeCardEl = (id, top) => ({
+    parentElement: laneBody,
+    style: {},
+    classList: { add: () => {}, remove: () => {} },
+    getAttribute: (name) => (name === 'data-task-id' ? id : (name === 'data-status' ? statusById[id] : null)),
+    closest: () => ({ hasAttribute: () => false }),
+    getBoundingClientRect: () => {
+      const left = statusById[id] === 'completed' ? 460 : (statusById[id] === 'in_progress' ? 230 : 12);
+      return { left, top, right: left + 200, bottom: top + 40, width: 200, height: 40 };
+    },
+    cloneNode: () => ({
+      style: {},
+      removeAttribute: () => {},
+      setAttribute: () => {},
+      animate: () => ({ cancel: () => {}, finished: new Promise(() => {}) }),
+      parentNode: null,
+    }),
+    animate: () => ({ cancel: () => {} }),
+  });
+  const cardEls = [
+    makeCardEl('task-1', 100),
+    makeCardEl('task-2', 160),
+    makeCardEl('task-3', 100),
+    makeCardEl('task-4', 160),
+  ];
+  const root = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 680, bottom: 600, width: 680, height: 600 }),
+    querySelectorAll: (selector) => (selector === '.tkb-card' ? cardEls : []),
+  };
+  const flights = { appendChild: () => {}, replaceChildren: () => {} };
+  const hostFor = (el) => {
+    if (el.props.className === 'tkb-root') {
+      if (commitStatusById) {
+        statusById = commitStatusById;
+        commitStatusById = null;
+      }
+      return root;
+    }
+    if (el.props.className === 'tkb-flights') return flights;
+    return null;
+  };
+  const react = statefulReact();
+  const { slots } = boot({ agentTeam: twoChain }, { react });
+  const render = (team) => react.render(slots['sidebar.right.pane.tab'](sessionProps(team)), hostFor);
+  const findCard = (tree, id) => {
+    let hit = null;
+    renderTree(tree, (el) => { if (!hit && el.props && el.props['data-task-id'] === id) hit = el; });
+    return hit;
+  };
+
+  try {
+    render(twoChain);
+
+    // Complete task-1 (unlocks task-3): FLIP flight runs 430ms.
+    commitStatusById = { ...statusById, 'task-1': 'completed' };
+    const step1 = {
+      ...twoChain,
+      tasks: twoChain.tasks.map((task) => {
+        if (task.id === 'task-1') return { ...task, status: 'completed', revision: 2 };
+        if (task.id === 'task-3') return { ...task, ready: true, revision: 2 };
+        return task;
+      }),
+    };
+    let tree = render(step1);
+    tree = render(step1);
+    assert.equal(findByClass(tree, 'tkb-wires'), null, 'relay wire waits while card is mid-flight');
+    assert.ok(!findCard(tree, 'task-3').props.className.includes('is-unlocked'), 'unlock pulse waits for causal wire');
+
+    // 200ms later, task-2 also completes before task-1's wire fired: both wires must merge!
+    t.mock.timers.tick(200);
+    commitStatusById = { ...statusById, 'task-2': 'completed' };
+    const step2 = {
+      ...step1,
+      tasks: step1.tasks.map((task) => {
+        if (task.id === 'task-2') return { ...task, status: 'completed', revision: 2 };
+        if (task.id === 'task-4') return { ...task, ready: true, revision: 2 };
+        return task;
+      }),
+    };
+    render(step2);
+
+    // After 450ms from step2, BOTH relay wires shoot together, and unlock pulse follows 120ms later.
+    t.mock.timers.tick(450);
+    tree = render(step2);
+    const wiresSvg = findByClass(tree, 'tkb-wires');
+    assert.ok(wiresSvg, 'merged relay wires fire once flight lands');
+    const paths = [];
+    renderTree(wiresSvg, (el) => { if (el.type === 'path' && el.props.d) paths.push(el.props.d); });
+    assert.equal(paths.length, 2, 'task-1 relay was merged with task-2 instead of dropped');
+    assert.ok(!findCard(tree, 'task-3').props.className.includes('is-unlocked'), 'unlock pulse triggers after wire starts');
+
+    t.mock.timers.tick(130);
+    tree = render(step2);
+    assert.ok(findCard(tree, 'task-3').props.className.includes('is-unlocked'), 'task-3 pulses as wire arrives');
+    assert.ok(findCard(tree, 'task-4').props.className.includes('is-unlocked'), 'task-4 pulses as wire arrives');
+
+    // Verify scroll cancels pending delayed relay timer.
+    t.mock.timers.tick(1000);
+    commitStatusById = { 'task-1': 'in_progress', 'task-2': 'in_progress', 'task-3': 'pending', 'task-4': 'pending' };
+    render(twoChain);
+    commitStatusById = { ...statusById, 'task-1': 'completed' };
+    tree = render(step1);
+    findByClass(tree, 'tkb-lanes').props.onScrollCapture();
+    t.mock.timers.tick(600);
+    tree = render(step1);
+    assert.equal(findByClass(tree, 'tkb-wires'), null, 'scrolling during flight cancels queued relay wire');
+  } finally {
+    react.unmount();
+  }
+});
+
+test('fallback team and catalog channels notify independently without cross-rerenders', () => {
+  const reactTitle = statefulReact();
+  let setCount = 0;
+  const countingReact = {
+    ...reactTitle,
+    React: {
+      ...reactTitle.React,
+      useState(init) {
+        const [val, setVal] = reactTitle.React.useState(init);
+        return [val, (next) => { setCount += 1; return setVal(next); }];
+      },
+    },
+  };
+  const { plugin, slots } = boot({ agentTeam: rcTeam }, { react: countingReact });
+  try {
+    countingReact.render(countingReact.React.createElement(slots['sidebar.right.pane.tab.title'], sessionProps(rcTeam)));
+    plugin.__internals.storeFallbackCatalog('S-lead', [{ id: 'S-b', label: 'Bob' }]);
+    plugin.__internals.storeFallbackCatalog('S-lead', [{ id: 'S-b', label: 'Bob' }, { id: 'S-c', label: 'Cara' }]);
+    assert.equal(setCount, 0, 'catalog updates never bump TeamKanbanTitle (useTeamSource)');
+
+    plugin.__internals.storeFallbackTeam('S-lead', {
+      ...rcTeam,
+      tasks: rcTeam.tasks.map((task) => (task.id === 'task-2' ? { ...task, status: 'completed', revision: 4 } : task)),
+    });
+    assert.equal(setCount, 1, 'team update bumps useTeamSource once');
+  } finally {
+    countingReact.unmount();
+  }
+});
+
+test('ordinary running subagent on rc.3 does not push a finished all-done board into fast polling', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const doneTeam = {
+    enabled: true,
+    tasks: [
+      { id: 'task-1', revision: 2, subject: 'One', description: '', status: 'completed', blockedBy: [], writeScopes: [], ownerId: 'S-b', ownerName: 'Bob', ready: true, writeScopeWarnings: [] },
+    ],
+  };
+  let pulls = 0;
+  const { slots, effects } = boot(() => {
+    pulls += 1;
+    return { agentTeam: doneTeam };
+  });
+  const props = {
+    ...sessionProps(doneTeam, { running: false }),
+    useProjection: (key) => {
+      if (key === 'agentTeam') return doneTeam;
+      if (key === 'subagentCatalog') return [{ id: 'S-sub', label: 'Explorer' }];
+      return undefined;
+    },
+    useSessionStatus: (select) => select(new Map([['S-sub', { running: true }]])),
+  };
+  slots['conversation.session.header.actions'](props);
+  const cleanups = effects.map((effect) => effect()).filter((cleanup) => typeof cleanup === 'function');
+  try {
+    // Drain the 3 initial idle settle probes (0, 1200, 3600ms), flushing microtasks between each.
+    t.mock.timers.tick(0);
+    await Promise.resolve();
+    t.mock.timers.tick(1200);
+    await Promise.resolve();
+    t.mock.timers.tick(2400);
+    await Promise.resolve();
+    const afterProbes = pulls;
+    assert.equal(afterProbes, 3, 'idle mode runs only the 3 initial settle probes');
+
+    // Advance 15s in 2.5s steps: must stay on 30s idle interval, NOT 2.5s fast polling.
+    for (let i = 0; i < 6; i += 1) {
+      t.mock.timers.tick(2500);
+      await Promise.resolve();
+    }
+    assert.equal(pulls, afterProbes, 'running ordinary subagent must not trigger 2.5s fast polling on an all-done board');
+  } finally {
+    cleanups.forEach((cleanup) => cleanup());
+  }
+});
+
+test('watcher clears sessionTaskClocks when the team is disabled so re-enabling starts fresh', () => {
+  const react = statefulReact();
+  const { plugin, slots } = boot({ agentTeam: rcTeam }, { react });
+  try {
+    react.render(slots['conversation.session.header.actions'](sessionProps(rcTeam, { running: false })));
+    assert.ok(plugin.__internals.sessionTaskClocks.has('S-lead'), 'clock is tracked while team is active');
+
+    const disabled = { ...rcTeam, enabled: false };
+    react.render(slots['conversation.session.header.actions'](sessionProps(disabled, { running: false })));
+    assert.equal(plugin.__internals.sessionTaskClocks.has('S-lead'), false, 'disabling team clears cached task clock');
+  } finally {
+    react.unmount();
+  }
+});
+
+test('switching sessions invalidates in-flight disable promises immediately during render before passive effects', async () => {
+  await withDocument(fakeDocument(), async () => {
+    let rejectFirst;
+    const react = statefulReact();
+    const { slots } = boot({ agentTeam: rcTeam }, {
+      react,
+      teamControlResult: () => new Promise((_, reject) => { rejectFirst = reject; }),
+    });
+    const propsA = sessionProps(rcTeam, { sessionId: 'S-A' });
+    const propsB = sessionProps(rcTeam, { sessionId: 'S-B' });
+    try {
+      let tree = react.render(slots['sidebar.right.pane.tab'](propsA));
+      findByClass(tree, 'tkb-team__btn').props.onClick({ stopPropagation: () => {} });
+      tree = react.render(slots['sidebar.right.pane.tab'](propsA));
+      findByClass(tree, 'tkb-team__danger').props.onClick({ stopPropagation: () => {} });
+
+      // Switch to S-B: render phase itself increments sessionGenRef and clears teamBusyRef.
+      tree = react.render(slots['sidebar.right.pane.tab'](propsB));
+      rejectFirst(new Error('late A failure'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      tree = react.render(slots['sidebar.right.pane.tab'](propsB));
+      assert.equal(findByClass(tree, 'tkb-team__err'), null, 'late S-A rejection cannot write error into S-B');
+      assert.equal(findByClass(tree, 'tkb-team__pop'), null, 'S-B dialog stays closed');
     } finally {
       react.unmount();
     }
