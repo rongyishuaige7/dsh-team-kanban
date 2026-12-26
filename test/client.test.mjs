@@ -373,4 +373,63 @@ test('diffCatchup and debrief/steer builders synthesize away deltas and prompts'
   assert.match(buildSteerPrompt(conflictTask, model, null, (k, v) => `${k}:${v ? v.warning : ''}`), /overlap on auth\.ts/);
 });
 
+test('teamSignature notices derived writeScopeWarnings, writeScopes and description changes', () => {
+  const { teamSignature } = loadClient();
+  const base = rcTeam();
+  const withWarn = {
+    ...base,
+    tasks: base.tasks.map((task) => (task.id === 'task-2' ? { ...task, writeScopeWarnings: ['overlap with task-3'] } : task)),
+  };
+  const withScope = {
+    ...base,
+    tasks: base.tasks.map((task) => (task.id === 'task-2' ? { ...task, writeScopes: ['src/b.ts'] } : task)),
+  };
+  const withDesc = {
+    ...base,
+    tasks: base.tasks.map((task) => (task.id === 'task-2' ? { ...task, description: 'updated detail' } : task)),
+  };
+  assert.notEqual(teamSignature(base), teamSignature(withWarn));
+  assert.notEqual(teamSignature(base), teamSignature(withScope));
+  assert.notEqual(teamSignature(base), teamSignature(withDesc));
+});
+
+test('fallback catalog store preserves identity for equal pulls and stays bounded', () => {
+  const { storeFallbackCatalog, readFallbackCatalog, FALLBACK_LIMIT } = loadClient();
+  const first = [{ id: 'S-b', label: 'Bob' }];
+  storeFallbackCatalog('S', first);
+  storeFallbackCatalog('S', [{ id: 'S-b', label: 'Bob' }]);
+  assert.equal(readFallbackCatalog('S'), first);
+  const updated = [{ id: 'S-b', label: 'Bob' }, { id: 'S-c', label: 'Cara' }];
+  storeFallbackCatalog('S', updated);
+  assert.equal(readFallbackCatalog('S'), updated);
+
+  for (let index = 0; index <= FALLBACK_LIMIT; index += 1) {
+    storeFallbackCatalog(`s${index}`, [{ id: `m-${index}`, label: `M${index}` }]);
+  }
+  assert.equal(readFallbackCatalog('S'), undefined);
+  assert.ok(readFallbackCatalog(`s${FALLBACK_LIMIT}`));
+});
+
+test('nextClockDelay schedules exact stall and minute boundaries without idle polling', () => {
+  const { normalizeTeam, buildModel, syncSessionClock, nextClockDelay } = loadClient();
+  const team = normalizeTeam(rcTeam(), 'S-lead');
+  const t0 = 1_000_000;
+
+  // Running task schedules straight to the 3-minute mark instead of polling every 4s.
+  const runningModel = buildModel(team, [{ id: 'S-b', label: 'Bob' }], new Map([['S-b', { running: true }]]), {}, 'S-lead');
+  const clock1 = syncSessionClock('S-run', runningModel, t0);
+  const delayToLong = nextClockDelay(runningModel, clock1, t0 + 10_000);
+  assert.ok(delayToLong >= 170_000 && delayToLong <= 170_200, `expected ~170s to 3m threshold, got ${delayToLong}`);
+  const delayNextMinute = nextClockDelay(runningModel, clock1, t0 + 195_000);
+  assert.ok(delayNextMinute >= 45_000 && delayNextMinute <= 45_200, `expected ~45s to 4m tick, got ${delayNextMinute}`);
+
+  // Idle owner schedules right to the 4s stall boundary, then stops once stalled.
+  const idleModel = buildModel(team, [{ id: 'S-b', label: 'Bob' }], new Map([['S-b', { running: false }]]), {}, 'S-lead');
+  const clock2 = syncSessionClock('S-idle', idleModel, t0);
+  const delayToStall = nextClockDelay(idleModel, clock2, t0 + 1_500);
+  assert.ok(delayToStall >= 2_500 && delayToStall <= 2_600, `expected ~2.5s to 4s stall threshold, got ${delayToStall}`);
+  assert.equal(nextClockDelay(idleModel, clock2, t0 + 5_000), Infinity, 'already stalled tasks need no further timer');
+});
+
+
 

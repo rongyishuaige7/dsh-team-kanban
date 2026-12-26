@@ -159,6 +159,7 @@ function boot(pulledValues, { tabs = [], teamControl = true, teamControlResult =
     sidebarRightTabs: { register: () => () => {} },
     sidebarRight: {
       registerCloseHandler: () => () => {},
+      openTabs: { getSnapshot: () => tabs.slice() },
       tabsIn: () => tabs,
       openTabIn: (sessionId, kind) => opened.push([sessionId, kind]),
       closeIn: (sessionId, tabId) => {
@@ -827,10 +828,67 @@ test('a board that lands after its attempt gets its column back', async (t) => {
       tabs.push({ id: 'late-1', kind: 'dsh-team-kanban.board', sessionId: 'S-lead' });
       t.mock.timers.tick(120);
       assert.deepEqual(layoutCalls, ['open', 'close', 'open']);
+      // Remaining retries (400..9000ms) must be cancelled after landing.
+      t.mock.timers.tick(9000);
+      assert.deepEqual(layoutCalls, ['open', 'close', 'open']);
     } finally {
       cleanups.forEach((cleanup) => cleanup());
     }
   });
+});
+
+test('watcher syncs pulled subagentCatalog into the board header strip', async () => {
+  const pulledCatalog = [
+    { id: 'S-b', label: 'Bob' },
+    { id: 'S-c', label: 'Cara' },
+  ];
+  const { plugin, slots, effects } = boot({ agentTeam: rcTeam, subagentCatalog: pulledCatalog });
+  const props = sessionProps(rcTeam, { running: true });
+  slots['conversation.session.header.actions'](props);
+  const cleanups = effects.map((effect) => effect()).filter((cleanup) => typeof cleanup === 'function');
+  await new Promise((resolve) => setImmediate(resolve));
+  try {
+    assert.deepEqual(plugin.__internals.readFallbackCatalog('S-lead'), pulledCatalog);
+    const board = slots['sidebar.right.pane.tab'](props);
+    const matesStrip = findByClass(board, 'tkb-mates');
+    const stripText = textOf(matesStrip);
+    assert.ok(stripText.includes('Bob') && stripText.includes('Cara'), `expected pulled teammates in strip, got: ${stripText}`);
+  } finally {
+    cleanups.forEach((cleanup) => cleanup());
+  }
+});
+
+test('visible tasks override an earlier unsupported mark and resume pulling', async () => {
+  const refreshed = {
+    ...rcTeam,
+    tasks: rcTeam.tasks.map((task) => (task.id === 'task-2' ? { ...task, status: 'completed', revision: 4 } : task)),
+  };
+  const { plugin, slots, effects } = boot({ agentTeam: refreshed });
+  plugin.__internals.markUnsupported('S-lead');
+  assert.ok(plugin.__internals.unsupportedSessions.has('S-lead'));
+  slots['conversation.session.header.actions'](sessionProps(rcTeam, { running: false }));
+  const cleanups = effects.map((effect) => effect()).filter((cleanup) => typeof cleanup === 'function');
+  await new Promise((resolve) => setImmediate(resolve));
+  try {
+    assert.equal(plugin.__internals.readFallbackTeam('S-lead').tasks[1].status, 'completed');
+    assert.ok(!plugin.__internals.unsupportedSessions.has('S-lead'));
+  } finally {
+    cleanups.forEach((cleanup) => cleanup());
+  }
+});
+
+test('plugin unload closes all matching tabs in a session and clears fallback caches', () => {
+  const tabs = [
+    { id: 'board-1', kind: 'dsh-team-kanban.board', sessionId: 'S-lead' },
+    { id: 'board-2', kind: 'dsh-team-kanban.board', sessionId: 'S-lead' },
+  ];
+  const { plugin, closed, disposers } = boot({ agentTeam: rcTeam }, { tabs });
+  plugin.__internals.storeFallbackTeam('S-lead', rcTeam);
+  plugin.__internals.storeFallbackCatalog('S-lead', [{ id: 'S-b', label: 'Bob' }]);
+  disposers.forEach((dispose) => { if (typeof dispose === 'function') dispose(); });
+  assert.equal(plugin.__internals.readFallbackTeam('S-lead'), undefined);
+  assert.equal(plugin.__internals.readFallbackCatalog('S-lead'), undefined);
+  assert.deepEqual(closed, ['board-1', 'board-2'], 'all matching board tabs in the session are closed');
 });
 
 test('a chip left under the 0.3.x kind is closed and replaced', async () => {

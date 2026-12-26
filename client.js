@@ -572,7 +572,10 @@ window.__ModuleLoader__.load({
             task.ownerId || '',
             task.ownerName || '',
             task.subject || '',
+            task.description || '',
             Array.isArray(task.blockedBy) ? task.blockedBy.join('+') : '',
+            Array.isArray(task.writeScopes) ? task.writeScopes.join('+') : '',
+            Array.isArray(task.writeScopeWarnings) ? task.writeScopeWarnings.join('+') : '',
           ].join(':')
           : '')).join(','),
       ].join('|');
@@ -735,6 +738,25 @@ window.__ModuleLoader__.load({
       return best;
     }
 
+    function catalogSignature(raw) {
+      return Array.isArray(raw)
+        ? raw.map((entry) => (entry
+          ? [entry.id || '', entry.label || '', entry.name || '', entry.mode || ''].join(':')
+          : '')).join('|')
+        : 'absent';
+    }
+
+    function newestCatalog() {
+      let best;
+      for (let index = 0; index < arguments.length; index += 1) {
+        const candidate = arguments[index];
+        if (!Array.isArray(candidate)) continue;
+        const stamp = observe(candidate);
+        if (best === undefined || stamp > observe(best)) best = candidate;
+      }
+      return best;
+    }
+
     /* ------------------------------------------------------------------ *
      * Projection fallback store
      *
@@ -748,10 +770,27 @@ window.__ModuleLoader__.load({
 
     const FALLBACK_LIMIT = 32;
     const fallbackTeams = new Map();
+    const fallbackCatalogs = new Map();
     const fallbackListeners = new Set();
     /* Sessions whose host answered a pull without any `agentTeam` value: the
        Team feature is not installed there, so discovery stops. */
     const unsupportedSessions = new Set();
+
+    function addBounded(set, key) {
+      set.delete(key);
+      set.add(key);
+      while (set.size > FALLBACK_LIMIT) {
+        set.delete(set.values().next().value);
+      }
+    }
+
+    function setBounded(map, key, value) {
+      map.delete(key);
+      map.set(key, value);
+      while (map.size > FALLBACK_LIMIT) {
+        map.delete(map.keys().next().value);
+      }
+    }
 
     function notifyFallback(sessionId, changed) {
       fallbackListeners.forEach((listener) => listener(sessionId, changed));
@@ -762,6 +801,11 @@ window.__ModuleLoader__.load({
       return entry ? entry.value : undefined;
     }
 
+    function readFallbackCatalog(sessionId) {
+      const entry = fallbackCatalogs.get(sessionId);
+      return entry ? entry.value : undefined;
+    }
+
     function storeFallbackTeam(sessionId, value) {
       const signature = teamSignature(value);
       const current = fallbackTeams.get(sessionId);
@@ -769,18 +813,25 @@ window.__ModuleLoader__.load({
       /* An equal pull keeps the stored object so memoized views stay put. */
       const kept = changed ? value : current.value;
       restamp(kept);
-      fallbackTeams.delete(sessionId);
-      fallbackTeams.set(sessionId, { value: kept, signature });
-      while (fallbackTeams.size > FALLBACK_LIMIT) {
-        fallbackTeams.delete(fallbackTeams.keys().next().value);
-      }
+      setBounded(fallbackTeams, sessionId, { value: kept, signature });
       unsupportedSessions.delete(sessionId);
+      notifyFallback(sessionId, changed);
+    }
+
+    function storeFallbackCatalog(sessionId, value) {
+      if (!Array.isArray(value)) return;
+      const signature = catalogSignature(value);
+      const current = fallbackCatalogs.get(sessionId);
+      const changed = !current || current.signature !== signature;
+      const kept = changed ? value : current.value;
+      restamp(kept);
+      setBounded(fallbackCatalogs, sessionId, { value: kept, signature });
       notifyFallback(sessionId, changed);
     }
 
     function markUnsupported(sessionId) {
       if (unsupportedSessions.has(sessionId)) return;
-      unsupportedSessions.add(sessionId);
+      addBounded(unsupportedSessions, sessionId);
       console.warn('[team-kanban] this Host serves no agentTeam projection for', sessionId, '- stopping discovery for it');
       diag({ phase: 'unsupported', sessionId });
       notifyFallback(sessionId, true);
@@ -836,6 +887,33 @@ window.__ModuleLoader__.load({
       const raw = newestTeam(projected, listed, readFallbackTeam(sessionId));
       selected.current = raw;
       return normalizeTeam(raw, sessionId);
+    }
+
+    /* Same fallback road for `subagentCatalog`: on rc.3 the control stream
+       never delivers catalog updates either, so newly spawned teammates would
+       otherwise stay invisible in the header strip until a session switch. */
+    function useCatalogSource(props) {
+      const { sessionId, useProjection, useSessions } = props;
+      const projected = useProjection('subagentCatalog');
+      const listed = useSessions((state) => {
+        const entry = state.projectionsBySession && state.projectionsBySession[sessionId];
+        return entry && entry.values ? entry.values.subagentCatalog : undefined;
+      });
+      const selected = useRef(undefined);
+      const [, bump] = useState(0);
+      useEffect(() => {
+        const listener = (id, changed) => {
+          if (id !== sessionId) return;
+          if (changed || selected.current !== readFallbackCatalog(id)) bump((count) => count + 1);
+        };
+        fallbackListeners.add(listener);
+        return () => {
+          fallbackListeners.delete(listener);
+        };
+      }, [sessionId]);
+      const chosen = newestCatalog(listed, projected, readFallbackCatalog(sessionId));
+      selected.current = chosen;
+      return chosen;
     }
 
     /* ------------------------------------------------------------------ *
@@ -1020,12 +1098,19 @@ window.__ModuleLoader__.load({
       return clock;
     }
 
-    function syncSessionClock(sessionId, model, now) {
+    function syncSessionClock(sessionId, tasksOrModel, isRunningOrNow, maybeNow) {
+      const tasks = Array.isArray(tasksOrModel)
+        ? tasksOrModel
+        : (tasksOrModel && Array.isArray(tasksOrModel.tasks) ? tasksOrModel.tasks : EMPTY);
+      const isRunning = typeof isRunningOrNow === 'function'
+        ? isRunningOrNow
+        : (tasksOrModel && typeof tasksOrModel.isRunning === 'function' ? tasksOrModel.isRunning : () => false);
+      const now = typeof isRunningOrNow === 'function' ? maybeNow : isRunningOrNow;
       const clock = getSessionClock(sessionId);
       const seen = new Set();
-      model.tasks.forEach((task) => {
+      tasks.forEach((task) => {
         seen.add(task.id);
-        const running = task.ownerId ? model.isRunning(task.ownerId) : false;
+        const running = task.ownerId ? isRunning(task.ownerId) : false;
         let rec = clock.get(task.id);
         if (!rec) {
           rec = {
@@ -1051,6 +1136,38 @@ window.__ModuleLoader__.load({
         if (!seen.has(id)) clock.delete(id);
       });
       return clock;
+    }
+
+    function nextClockDelay(model, clock, now) {
+      if (!model || !clock || !model.active || model.active.length === 0) return Infinity;
+      let soonest = Infinity;
+      model.active.forEach((task) => {
+        const running = task.ownerId ? model.isRunning(task.ownerId) : false;
+        const mate = task.ownerId ? model.mateById.get(task.ownerId) : undefined;
+        if (mate && mate.phase === 'failed') return;
+        const rec = clock.get(task.id);
+        if (!rec) {
+          soonest = Math.min(soonest, 120);
+          return;
+        }
+        if (task.ownerId && !running && (!mate || mate.phase !== 'provisioning')) {
+          const idleMs = rec.idleSince ? Math.max(0, now - rec.idleSince) : 0;
+          if (idleMs < STALL_IDLE_MS) {
+            soonest = Math.min(soonest, Math.max(50, STALL_IDLE_MS - idleMs + 40));
+          }
+          return;
+        }
+        if (running && rec.startedAt) {
+          const elapsedMs = Math.max(0, now - rec.startedAt);
+          if (elapsedMs < LONG_RUN_MS) {
+            soonest = Math.min(soonest, Math.max(100, LONG_RUN_MS - elapsedMs + 100));
+          } else {
+            const rem = 60000 - (elapsedMs % 60000);
+            soonest = Math.min(soonest, Math.max(100, rem + 100));
+          }
+        }
+      });
+      return soonest;
     }
 
     function detectStall(task, running, mate, idleMs, elapsedMs) {
@@ -1240,17 +1357,8 @@ window.__ModuleLoader__.load({
       /* `normalizeTeam` keeps one object per raw value and content, so the
          memo below follows the task data, not only container identity. */
       const team = useTeamSource(props);
-      const projectedCatalog = useProjection('subagentCatalog');
-      const listedCatalog = useSessions((state) => {
-        const entry = state.projectionsBySession && state.projectionsBySession[sessionId];
-        return entry && entry.values ? entry.values.subagentCatalog : undefined;
-      });
-      const catalog = projectedCatalog || listedCatalog;
-      const catalogSignature = Array.isArray(catalog)
-        ? catalog.map((entry) => (entry
-          ? [entry.id, entry.label || '', entry.name || '', entry.mode || ''].join(':')
-          : '')).join('|')
-        : 'absent';
+      const catalog = useCatalogSource(props);
+      const catalogSig = catalogSignature(catalog);
       const statuses = useSessionStatus(selectStatusMap);
       const summaries = useSessions(selectSummaries);
       const tabInfo = useTabInfo();
@@ -1309,12 +1417,12 @@ window.__ModuleLoader__.load({
 
       const model = useMemo(
         () => buildModel(team, catalog, statuses, summaries, sessionId),
-        [team, catalog, catalogSignature, statuses, summaries, sessionId],
+        [team, catalog, catalogSig, statuses, summaries, sessionId],
       );
       latestModelRef.current = model;
       void clockNow;
       const nowMs = Date.now();
-      const taskClock = syncSessionClock(sessionId, model, nowMs);
+      const taskClock = sessionTaskClocks.get(sessionId);
       const crit = useMemo(
         () => (model.allDone ? computeCriticalPath(model.tasks) : null),
         [model.allDone, model.tasks],
@@ -1638,10 +1746,14 @@ window.__ModuleLoader__.load({
       }, [cleanupFlights, clearReplayTimers]);
 
       useEffect(() => {
-        if (!hasVisibleBoard || model.active.length === 0) return undefined;
-        const id = setInterval(() => setClockNow(Date.now()), 4200);
-        return () => clearInterval(id);
-      }, [hasVisibleBoard, model.active.length]);
+        if (!hasVisibleBoard) return undefined;
+        const now = Date.now();
+        const clock = syncSessionClock(sessionId, model, now);
+        const delay = nextClockDelay(model, clock, now);
+        if (!Number.isFinite(delay)) return undefined;
+        const id = setTimeout(() => setClockNow(Date.now()), delay);
+        return () => clearTimeout(id);
+      }, [hasVisibleBoard, sessionId, model, clockNow]);
 
       useEffect(() => {
         if (!model.allDone && critStage !== -1) {
@@ -2341,7 +2453,7 @@ window.__ModuleLoader__.load({
         const owner = ownerDisplay(task, model, t);
         const running = task.ownerId ? model.isRunning(task.ownerId) : false;
         const mateInfo = task.ownerId ? model.mateById.get(task.ownerId) : undefined;
-        const rec = taskClock.get(task.id);
+        const rec = taskClock ? taskClock.get(task.id) : undefined;
         const idleMs = rec && rec.idleSince ? Math.max(0, nowMs - rec.idleSince) : 0;
         const elapsedMs = rec && rec.startedAt ? Math.max(0, nowMs - rec.startedAt) : 0;
         const stall = detectStall(task, running, mateInfo, idleMs, elapsedMs);
@@ -3064,7 +3176,7 @@ window.__ModuleLoader__.load({
        track width. One shot only: a column the user folds later stays folded. */
     function ensureColumnOnce(ctx, sessionId) {
       if (columnEnsured.has(sessionId)) return;
-      columnEnsured.add(sessionId);
+      addBounded(columnEnsured, sessionId);
       try {
         if (typeof document === 'undefined') return;
         if (rightColumnShown()) return;
@@ -3086,19 +3198,32 @@ window.__ModuleLoader__.load({
       const listedChild = useSessions(selectListedChild);
       const child = !!(addressedChild || listedChild);
       const team = useTeamSource(props);
+      const catalog = useCatalogSource(props);
       const runningNow = useSession((state) => (state && state.running ? 1 : 0));
       const statuses = useSessionStatus(selectStatusMap);
       const summaries = useSessions(selectSummaries);
+      const isRunning = useCallback(
+        (id) => sessionRunning(statuses, summaries, id),
+        [statuses, summaries],
+      );
       const teamRunning = !!team && (
-        (team.members || EMPTY).some((member) => member.role !== 'lead'
-          && sessionRunning(statuses, summaries, member.id))
+        (team.members || EMPTY).some((member) => member.role !== 'lead' && isRunning(member.id))
+        || (!team.members && (Array.isArray(catalog) ? catalog : EMPTY).some((entry) => entry && entry.id && isRunning(entry.id)))
         || team.tasks.some((task) => task.status === 'in_progress' && task.ownerId
-          && task.ownerId !== team.leadId && sessionRunning(statuses, summaries, task.ownerId)));
+          && task.ownerId !== team.leadId && isRunning(task.ownerId)));
+      const unsupported = unsupportedSessions.has(sessionId);
       const plan = child ? 'off' : pullPlan(team, {
         running: runningNow === 1,
         teamRunning,
-        unsupported: unsupportedSessions.has(sessionId),
+        unsupported,
       });
+
+      /* Keep the per-session task clock warm even while the user is looking at
+         another sidebar tab, so switching back shows true elapsed/stall time. */
+      useEffect(() => {
+        if (child || !team || team.enabled !== true) return;
+        syncSessionClock(sessionId, team.tasks, isRunning, Date.now());
+      }, [child, sessionId, team, isRunning]);
 
       /* Bounded pull of the Host's current values on the cadence `pullPlan`
          picks; an idle board normally costs nothing. This is the fallback for
@@ -3106,14 +3231,15 @@ window.__ModuleLoader__.load({
          0.2.2-rc.3. */
       useEffect(() => {
         if (child) return undefined;
-        if (unsupportedSessions.has(sessionId)) return undefined;
         /* Idle is not the same as "nothing happened". A turn can create its
            first task in the last second before `running` flips to 0, and the
            frame that would announce it never reaches this client. Mounting an
            idle Session, or ending a turn, therefore asks the Host a bounded
            number of times instead of trusting the last value it happened to
-           hold. Bounded on purpose: an idle board must not become a poller. */
-        const settle = plan === 'off' && runningNow !== 1;
+           hold. Bounded on purpose: an idle board must not become a poller.
+           When `plan` is active (e.g. visible tasks arrived over another road),
+           pulling proceeds even if the session was previously marked unsupported. */
+        const settle = plan === 'off' && runningNow !== 1 && !unsupported;
         if (plan === 'off' && !settle) return undefined;
 
         let live = true;
@@ -3127,6 +3253,7 @@ window.__ModuleLoader__.load({
           clearTimeout(timer);
           clearInterval(timer);
           extraTimers.forEach(clearTimeout);
+          extraTimers.length = 0;
         };
         const pull = async () => {
           if (busy || !live) return;
@@ -3144,6 +3271,9 @@ window.__ModuleLoader__.load({
           if (!live) return;
           if (values && typeof values === 'object') {
             failures = 0;
+            if (Array.isArray(values.subagentCatalog)) {
+              storeFallbackCatalog(sessionId, values.subagentCatalog);
+            }
             if (values.agentTeam && typeof values.agentTeam === 'object') {
               storeFallbackTeam(sessionId, values.agentTeam);
             } else if (!('agentTeam' in values)) {
@@ -3164,6 +3294,8 @@ window.__ModuleLoader__.load({
         };
 
         const runProbes = () => {
+          extraTimers.forEach(clearTimeout);
+          extraTimers.length = 0;
           failures = 0;
           live = true;
           [0, 1200, 3600].forEach((delay) => {
@@ -3210,17 +3342,28 @@ window.__ModuleLoader__.load({
           settleListeners.delete(onSettle);
           stop();
         };
-      }, [ctx, sessionId, child, plan, runningNow]);
+      }, [ctx, sessionId, child, plan, runningNow, unsupported]);
 
       /* Three states, never two. An absent projection means the frame or the
          Session baseline has not landed yet, which must not be read as "no
          tasks": doing so closed the board on reconnect and cold start, and the
          close handler then kept it closed. Only an explicit empty board closes. */
       const absent = team === undefined;
-      const hasTask = !absent && team.enabled === true && team.tasks.length > 0;
+      const taskCount = absent ? -1 : team.tasks.length;
+      const hasTask = !absent && team.enabled === true && taskCount > 0;
 
       useEffect(() => {
-        if (addressedChild || listedChild) return undefined;
+        if (child) return;
+        diag({
+          phase: 'watch',
+          sessionId,
+          running: runningNow === 1,
+          tasks: taskCount,
+        });
+      }, [child, sessionId, runningNow, taskCount]);
+
+      useEffect(() => {
+        if (child) return undefined;
 
         const listTabs = () => {
           try {
@@ -3238,20 +3381,14 @@ window.__ModuleLoader__.load({
           if (tab && tab.id && LEGACY_KINDS.includes(tab.kind)) closeBoardTab(ctx, sessionId, tab.id);
         });
 
-        diag({
-          phase: 'watch',
-          sessionId,
-          running: runningNow === 1,
-          tasks: absent ? -1 : team.tasks.length,
-        });
-
         if (absent) return undefined;
 
         if (!hasTask) {
           dismissedSessions.delete(sessionId);
           columnEnsured.delete(sessionId);
-          const tab = findBoardTab();
-          if (tab) closeBoardTab(ctx, sessionId, tab.id);
+          listTabs()
+            .filter((tab) => tab && tab.id && isBoardKind(tab.kind))
+            .forEach((tab) => closeBoardTab(ctx, sessionId, tab.id));
           return undefined;
         }
 
@@ -3307,7 +3444,8 @@ window.__ModuleLoader__.load({
         };
 
         if (attemptOpen(false)) {
-          openConfirmed.set(sessionId, true);
+          addBounded(columnEnsured, sessionId);
+          setBounded(openConfirmed, sessionId, true);
           diag({ phase: 'opened', sessionId });
           return undefined;
         }
@@ -3318,27 +3456,40 @@ window.__ModuleLoader__.load({
            one slow pull instead of giving up after 1.2 s: the tab is the only
            surface this plugin has, so a silent miss is a dead feature. */
         const delays = [120, 400, 1200, 2500, 5000, 9000];
-        const timers = delays.map((delay, index) =>
-          setTimeout(() => {
-            if (dismissedSessions.has(sessionId)) return;
+        let settled = false;
+        const timers = [];
+        const cancelTimers = () => {
+          timers.forEach(clearTimeout);
+          timers.length = 0;
+        };
+        delays.forEach((delay, index) => {
+          timers.push(setTimeout(() => {
+            if (settled || dismissedSessions.has(sessionId)) return;
             const last = index === delays.length - 1;
             if (attemptOpen(!last)) {
-              openConfirmed.set(sessionId, true);
+              settled = true;
+              cancelTimers();
+              addBounded(columnEnsured, sessionId);
+              setBounded(openConfirmed, sessionId, true);
               diag({ phase: 'opened', sessionId });
               return;
             }
             if (last) {
+              settled = true;
               const message = lastOpenError && lastOpenError.message
                 ? lastOpenError.message
                 : 'the tab type is registered but this Session never adopted it';
               console.warn('[team-kanban] gave up opening the board for', sessionId, '-', message);
               diag({ phase: 'open-failed', sessionId, error: message });
             }
-          }, delay)
-        );
+          }, delay));
+        });
 
-        return () => timers.forEach(clearTimeout);
-      }, [sessionId, addressedChild, listedChild, absent, hasTask, team, ctx]);
+        return () => {
+          settled = true;
+          cancelTimers();
+        };
+      }, [sessionId, child, absent, hasTask, ctx]);
 
       return null;
     }
@@ -5107,6 +5258,11 @@ window.__ModuleLoader__.load({
         columnEnsured.clear();
         sessionTaskClocks.clear();
         awaySnapshots.clear();
+        fallbackTeams.clear();
+        fallbackCatalogs.clear();
+        fallbackListeners.clear();
+        unsupportedSessions.clear();
+        settleListeners.clear();
         try {
           const openTabs = ctx.sidebarRight.openTabs && ctx.sidebarRight.openTabs.getSnapshot
             ? ctx.sidebarRight.openTabs.getSnapshot()
@@ -5119,8 +5275,9 @@ window.__ModuleLoader__.load({
         }
         sessions.forEach((sessionId) => {
           try {
-            const tab = (ctx.sidebarRight.tabsIn(sessionId) || []).find((entry) => entry && isBoardKind(entry.kind));
-            if (tab) closeBoardTab(ctx, sessionId, tab.id);
+            (ctx.sidebarRight.tabsIn(sessionId) || [])
+              .filter((entry) => entry && entry.id && isBoardKind(entry.kind))
+              .forEach((tab) => closeBoardTab(ctx, sessionId, tab.id));
           } catch (error) {
             /* The Session surface is already gone; nothing remains to close. */
           }
@@ -5182,7 +5339,7 @@ window.__ModuleLoader__.load({
                ones this plugin issues to clear an empty board. Only a close the
                plugin did not start counts as the user dismissing it. */
             if (selfClosing.has(sessionId)) return;
-            dismissedSessions.add(sessionId);
+            addBounded(dismissedSessions, sessionId);
           });
         } catch (e) {
           return () => {};
@@ -5240,6 +5397,8 @@ window.__ModuleLoader__.load({
         newestTeam,
         storeFallbackTeam,
         readFallbackTeam,
+        storeFallbackCatalog,
+        readFallbackCatalog,
         markUnsupported,
         unsupportedSessions,
         pullPlan,
@@ -5247,6 +5406,8 @@ window.__ModuleLoader__.load({
         buildModel,
         disambiguateMonos,
         ownerDisplay,
+        syncSessionClock,
+        nextClockDelay,
         detectStall,
         diffCatchup,
         computeCriticalPath,
